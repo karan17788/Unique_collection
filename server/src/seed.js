@@ -1,4 +1,5 @@
 import { Product } from './models.js'
+import { config } from './config.js'
 
 const image = (id) => `https://images.unsplash.com/${id}?auto=format&fit=crop&w=900&h=1150&q=85`
 const baseSamples = [
@@ -36,12 +37,36 @@ const demoProducts = [
 ]
 
 export async function seedProducts() {
+  if (config.nodeEnv === 'production') {
+    const sampleKeys = baseSamples.map((product) => `starter-${slugify(product.name)}`)
+    const legacySamples = baseSamples.map((product, index) => ({
+      updateOne: {
+        filter: {
+          slug: slugify(product.name),
+          category: product.category,
+          price: product.price,
+          originalPrice: product.originalPrice,
+          images: product.images,
+          sku: { $exists: false },
+          isSample: { $ne: true },
+        },
+        update: { $set: { isSample: true, seedKey: sampleKeys[index] } },
+      },
+    }))
+    await Product.bulkWrite(legacySamples)
+    const result = await Product.updateMany({ isSample: true, active: { $ne: false } }, { $set: { active: false } })
+    if (result.modifiedCount) console.log(`Disabled ${result.modifiedCount} sample products in the production catalog.`)
+    return
+  }
+
   if (!(await Product.exists())) {
     await Product.insertMany(baseSamples.map((product) => ({
       ...product,
+      isSample: true,
+      seedKey: `starter-${slugify(product.name)}`,
       slug: slugify(product.name),
     })))
-    console.log('Seeded starter product catalog.')
+    console.log('Seeded development starter catalog.')
   }
 
   const result = await Product.bulkWrite(demoProducts.map((product) => ({

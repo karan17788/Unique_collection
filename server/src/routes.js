@@ -9,7 +9,7 @@ import PDFDocument from 'pdfkit'
 import QRCode from 'qrcode'
 import { z } from 'zod'
 import { config } from './config.js'
-import { Coupon, LoyaltyTransaction, NewsletterSubscriber, Notification, Offer, Order, Product, ProductReview, QrCampaign, QrScan, ReturnRequest, SizeGuide, StockMovement, User } from './models.js'
+import { Banner, Coupon, DeliveryPolicy, LoyaltyTransaction, NewsletterSubscriber, Notification, Offer, Order, Product, ProductReview, QrCampaign, QrScan, ReturnRequest, SizeGuide, StockMovement, User } from './models.js'
 import { authenticate, optionalAuthenticate, requireAdmin } from './middleware.js'
 
 const router = Router()
@@ -34,16 +34,19 @@ const orderSchema = z.object({
     notes: z.string().max(1000).optional().default(''),
   }),
   items: z.array(z.object({
-    product: z.string().min(1),
+    product: z.string().refine(mongoose.isObjectIdOrHexString, 'A cart item has an invalid product reference. Remove it and add the product again.'),
     quantity: z.number().int().min(1).max(20),
     size: z.string().trim().min(1).max(20),
     color: z.string().trim().min(1).max(40),
   })).min(1).max(50),
   paymentMethod: z.enum(['cod', 'upi', 'razorpay']),
   couponCode: z.string().trim().max(40).optional().default(''),
+  idempotencyKey: z.string().trim().min(16).max(100).optional(),
 })
 const whatsappOrderSchema = orderSchema.omit({ paymentMethod: true })
 const rejectionSchema = z.object({ reason: z.string().trim().min(3).max(500) })
+const refundOrderSchema = z.object({ reason: z.string().trim().min(3).max(500) })
+const refundReconciliationSchema = z.object({ refundId: z.string().trim().min(5).max(100) })
 const couponSchema = z.object({
   code: z.string().trim().min(3).max(40).regex(/^[A-Za-z0-9_-]+$/, 'Coupon codes can only contain letters, numbers, underscores, and hyphens.'),
   discountType: z.enum(['percentage', 'fixed']),
@@ -54,6 +57,20 @@ const couponSchema = z.object({
   categories: z.array(z.string().trim().min(1).max(60)).optional().default([]),
   products: z.array(z.string().refine(mongoose.isValidObjectId)).optional().default([]),
   active: z.boolean().optional().default(true),
+})
+const bannerSchema = z.object({
+  title: z.string().trim().min(2).max(120),
+  subtitle: z.string().trim().max(240).optional().default(''),
+  image: z.string().url().max(2048),
+  buttonText: z.string().trim().max(40).optional().default(''),
+  targetPath: z.string().trim().min(1).max(300),
+  sortOrder: z.number().int().nonnegative().optional().default(0),
+  active: z.boolean().optional().default(true),
+})
+const deliveryPolicySchema = z.object({
+  standardCharge: z.number().nonnegative().max(10000000),
+  freeDeliveryThreshold: z.number().nonnegative().max(10000000),
+  policyText: z.string().trim().max(500).optional().default(''),
 })
 const returnSchema = z.object({
   orderItemIndex: z.number().int().nonnegative(),
@@ -222,6 +239,21 @@ async function calculateCoupon(code, orderItems, userId) {
   return { coupon, discount: Math.min(eligibleTotal, Math.round(rawDiscount * 100) / 100) }
 }
 
+async function getDeliveryPolicy() {
+  const saved = await DeliveryPolicy.findOne({ key: 'default' }).lean()
+  return {
+    standardCharge: saved?.standardCharge ?? config.deliveryStandardCharge,
+    freeDeliveryThreshold: saved?.freeDeliveryThreshold ?? config.freeDeliveryThreshold,
+    policyText: saved?.policyText ?? config.deliveryPolicyText,
+  }
+}
+
+function calculateDeliveryCharge(subtotal, policy) {
+  return policy.freeDeliveryThreshold > 0 && subtotal >= policy.freeDeliveryThreshold
+    ? 0
+    : policy.standardCharge
+}
+
 async function claimCoupon(coupon, userId) {
   if (!coupon) return true
   const filter = { _id: coupon._id, active: true }
@@ -336,6 +368,62 @@ function createOrderNumber() {
   return `UC${Date.now().toString().slice(-8)}${crypto.randomBytes(6).toString('hex').toUpperCase()}`
 }
 
+function orderResponse(order) {
+  return {
+    id: order._id,
+    _id: order._id,
+    orderNumber: order.orderNumber,
+    items: order.items,
+    subtotal: order.subtotal,
+    discount: order.discount,
+    deliveryCharges: order.deliveryCharges,
+    total: order.total,
+    paymentMethod: order.paymentMethod,
+    paymentStatus: order.paymentStatus,
+    status: order.status,
+  }
+}
+
+async function applyRazorpayRefund(order, refund, reason, changedBy) {
+  const updated = await Order.findOneAndUpdate(
+    {
+      _id: order._id,
+      razorpayRefundStatus: 'pending',
+      $or: [{ razorpayRefundId: '' }, { razorpayRefundId: refund.id }],
+    },
+    refund.status === 'failed'
+      ? { $set: { razorpayRefundId: refund.id, razorpayRefundStatus: 'failed' } }
+      : {
+          $set: {
+            razorpayRefundId: refund.id,
+            razorpayRefundStatus: refund.status,
+            paymentStatus: refund.status === 'processed' ? 'refunded' : 'paid',
+            status: 'cancelled',
+            inventoryIssue: '',
+          },
+          $push: { statusHistory: { status: 'cancelled', note: `Razorpay refund ${refund.status}: ${reason}` } },
+        },
+    { new: true },
+  )
+  if (!updated) return null
+  if (refund.status === 'failed') return { order: updated, refundStatus: refund.status }
+  let inventoryWarning = ''
+  if (order.inventoryReserved) {
+    try {
+      await releaseStock(order.items, order._id, changedBy, 'Razorpay refund cancelled order')
+      await Order.updateOne({ _id: order._id }, { $set: { inventoryReserved: false } })
+      updated.inventoryReserved = false
+    } catch (error) {
+      console.error(`Could not restore inventory for refunded order ${order.orderNumber}:`, error)
+      inventoryWarning = 'The refund was confirmed, but inventory needs manual reconciliation.'
+      await Order.updateOne({ _id: order._id }, { $set: { inventoryIssue: inventoryWarning } })
+    }
+  }
+  if (!['cancelled', 'rejected'].includes(order.status)) await releaseOrderCoupon(order)
+  await notifyUser(order.user, 'order_cancelled', 'Order cancelled and refund requested', `Order ${order.orderNumber} was cancelled. Razorpay refund status: ${refund.status}.`, `/orders?order=${order._id}`)
+  return { order: updated, refundStatus: refund.status, inventoryWarning }
+}
+
 router.get('/health', (req, res) => res.json({ status: 'ok' }))
 
 router.post('/newsletter', async (req, res) => {
@@ -379,7 +467,20 @@ router.post('/coupons/validate', authenticate, async (req, res) => {
   const items = await buildOrderItems(parsed.data.items)
   const subtotal = items.reduce((sum, item) => sum + item.price * item.quantity, 0)
   const { coupon, discount } = await calculateCoupon(parsed.data.code, items, req.user._id)
-  res.json({ coupon: { code: coupon.code, discountType: coupon.discountType, discountValue: coupon.discountValue }, subtotal, discount, total: subtotal - discount })
+  const deliveryPolicy = await getDeliveryPolicy()
+  const deliveryCharges = calculateDeliveryCharge(subtotal - discount, deliveryPolicy)
+  res.json({ coupon: { code: coupon.code, discountType: coupon.discountType, discountValue: coupon.discountValue }, subtotal, discount, deliveryCharges, deliveryPolicy, total: subtotal - discount + deliveryCharges })
+})
+
+router.post('/checkout/quote', authenticate, async (req, res) => {
+  const parsed = z.object({ items: orderSchema.shape.items, couponCode: z.string().trim().max(40).optional().default('') }).safeParse(req.body)
+  if (!parsed.success) return res.status(400).json({ message: parsed.error.issues[0]?.message || 'Enter valid bag contents before checkout.' })
+  const items = await buildOrderItems(parsed.data.items)
+  const subtotal = Math.round(items.reduce((sum, item) => sum + item.price * item.quantity, 0) * 100) / 100
+  const { discount } = await calculateCoupon(parsed.data.couponCode, items, req.user._id)
+  const deliveryPolicy = await getDeliveryPolicy()
+  const deliveryCharges = calculateDeliveryCharge(subtotal - discount, deliveryPolicy)
+  res.json({ subtotal, discount, deliveryCharges, deliveryPolicy, total: Math.round((subtotal - discount + deliveryCharges) * 100) / 100 })
 })
 
 router.get('/products', async (req, res) => {
@@ -393,6 +494,15 @@ router.get('/products', async (req, res) => {
   if (searchTerm) query.select({ score: { $meta: 'textScore' } })
   const products = await query.sort(sort).limit(100).lean()
   res.json({ products })
+})
+
+router.get('/banners', async (req, res) => {
+  const banners = await Banner.find({ active: true }).sort({ sortOrder: 1, createdAt: -1 }).lean()
+  res.json({ banners })
+})
+
+router.get('/delivery-policy', async (req, res) => {
+  res.json({ policy: await getDeliveryPolicy() })
 })
 
 router.get('/products/best-sellers', async (req, res) => {
@@ -655,15 +765,27 @@ router.put('/auth/wishlist', authenticate, async (req, res) => {
 router.post('/orders', authenticate, async (req, res) => {
   const parsed = orderSchema.safeParse(req.body)
   if (!parsed.success) return res.status(400).json({ message: parsed.error.issues[0]?.message || 'Please check the order details.' })
+  if (parsed.data.idempotencyKey) {
+    const existing = await Order.findOne({ idempotencyKey: parsed.data.idempotencyKey })
+    if (existing) {
+      if (existing.user?.toString() !== req.user._id.toString()) return res.status(409).json({ message: 'This checkout retry key has already been used.' })
+      return res.json({ order: orderResponse(existing) })
+    }
+  }
   const orderItems = await buildOrderItems(parsed.data.items)
   const subtotal = orderItems.reduce((sum, item) => sum + item.price * item.quantity, 0)
   const { coupon, discount } = await calculateCoupon(parsed.data.couponCode, orderItems, req.user._id)
-  const deliveryCharges = 0
-  const total = subtotal - discount + deliveryCharges
+  const deliveryPolicy = await getDeliveryPolicy()
+  const deliveryCharges = calculateDeliveryCharge(subtotal - discount, deliveryPolicy)
+  const total = Math.round((subtotal - discount + deliveryCharges) * 100) / 100
   const orderNumber = createOrderNumber()
   const shouldReserve = parsed.data.paymentMethod !== 'razorpay'
   const couponClaimed = await claimCoupon(coupon, req.user._id)
-  if (!couponClaimed) return res.status(409).json({ message: 'This coupon was just used or is no longer available.' })
+  if (!couponClaimed) {
+    const existing = parsed.data.idempotencyKey ? await Order.findOne({ idempotencyKey: parsed.data.idempotencyKey }) : null
+    if (existing?.user?.toString() === req.user._id.toString()) return res.json({ order: orderResponse(existing) })
+    return res.status(409).json({ message: 'This coupon was just used or is no longer available.' })
+  }
   let stockReserved = false
   let order
   try {
@@ -678,6 +800,7 @@ router.post('/orders', authenticate, async (req, res) => {
       deliveryCharges,
       total,
       paymentMethod: parsed.data.paymentMethod,
+      idempotencyKey: parsed.data.idempotencyKey,
       inventoryReserved: shouldReserve,
       status: 'pending',
       paymentStatus: 'pending',
@@ -694,33 +817,62 @@ router.post('/orders', authenticate, async (req, res) => {
   } catch (error) {
     if (stockReserved) await releaseStock(orderItems, null, req.user._id, 'Order creation rollback')
     if (couponClaimed) await releaseCoupon(coupon, req.user._id)
+    if (error.code === 11000 && parsed.data.idempotencyKey) {
+      const existing = await Order.findOne({ idempotencyKey: parsed.data.idempotencyKey })
+      if (existing?.user?.toString() === req.user._id.toString()) return res.json({ order: orderResponse(existing) })
+    }
     throw error
   }
   await notifyUser(req.user._id, 'order_placed', 'Order received', `Order ${order.orderNumber} is pending review.`, `/orders?order=${order._id}`)
-  res.status(201).json({ order: { id: order._id, _id: order._id, orderNumber: order.orderNumber, total: order.total, paymentStatus: order.paymentStatus, discount: order.discount } })
+  res.status(201).json({ order: orderResponse(order) })
 })
 
 router.post('/orders/whatsapp', optionalAuthenticate, async (req, res) => {
   const parsed = whatsappOrderSchema.safeParse(req.body)
   if (!parsed.success) return res.status(400).json({ message: parsed.error.issues[0]?.message || 'Please check the order details.' })
+  if (parsed.data.idempotencyKey) {
+    const existing = await Order.findOne({ idempotencyKey: parsed.data.idempotencyKey })
+    if (existing) {
+      const sameOwner = req.user
+        ? existing.user?.toString() === req.user._id.toString()
+        : !existing.user && existing.customer.mobile === parsed.data.customer.mobile
+      if (!sameOwner) return res.status(409).json({ message: 'This checkout retry key has already been used.' })
+      return res.json({ order: orderResponse(existing) })
+    }
+  }
   const orderItems = await buildOrderItems(parsed.data.items)
-  const subtotal = orderItems.reduce((sum, item) => sum + item.price * item.quantity, 0)
-  const order = await Order.create({
-    orderNumber: createOrderNumber(),
-    user: req.user?._id || null,
-    customer: parsed.data.customer,
-    items: orderItems,
-    subtotal,
-    deliveryCharges: 0,
-    total: subtotal,
-    paymentMethod: 'whatsapp',
-    paymentStatus: 'pending',
-    inventoryReserved: false,
-    status: 'pending',
-    statusHistory: [{ status: 'pending', note: 'WhatsApp order placed' }],
-  })
+  const subtotal = Math.round(orderItems.reduce((sum, item) => sum + item.price * item.quantity, 0) * 100) / 100
+  const deliveryPolicy = await getDeliveryPolicy()
+  const deliveryCharges = calculateDeliveryCharge(subtotal, deliveryPolicy)
+  let order
+  try {
+    order = await Order.create({
+      orderNumber: createOrderNumber(),
+      user: req.user?._id || null,
+      customer: parsed.data.customer,
+      items: orderItems,
+      subtotal,
+      deliveryCharges,
+      total: Math.round((subtotal + deliveryCharges) * 100) / 100,
+      paymentMethod: 'whatsapp',
+      paymentStatus: 'pending',
+      idempotencyKey: parsed.data.idempotencyKey,
+      inventoryReserved: false,
+      status: 'pending',
+      statusHistory: [{ status: 'pending', note: 'WhatsApp order placed' }],
+    })
+  } catch (error) {
+    if (error.code === 11000 && parsed.data.idempotencyKey) {
+      const existing = await Order.findOne({ idempotencyKey: parsed.data.idempotencyKey })
+      const sameOwner = req.user
+        ? existing?.user?.toString() === req.user._id.toString()
+        : !existing?.user && existing?.customer.mobile === parsed.data.customer.mobile
+      if (sameOwner) return res.json({ order: orderResponse(existing) })
+    }
+    throw error
+  }
   await notifyUser(order.user, 'order_placed', 'Order received', `WhatsApp order ${order.orderNumber} is pending review.`, `/order-confirmation/${order.orderNumber}`)
-  res.status(201).json({ order: { id: order._id, _id: order._id, orderNumber: order.orderNumber, items: order.items, total: order.total, status: order.status } })
+  res.status(201).json({ order: orderResponse(order) })
 })
 
 router.get('/orders/mine', authenticate, async (req, res) => {
@@ -823,6 +975,7 @@ router.patch('/orders/mine/:id/cancel', authenticate, async (req, res) => {
   if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ message: 'Invalid order.' })
   const order = await Order.findOne({ _id: req.params.id, user: req.user._id })
   if (!order) return res.status(404).json({ message: 'Order not found.' })
+  if (order.paymentStatus === 'paid' || order.inventoryReservationInProgress) return res.status(409).json({ message: 'This order has an online payment. Contact the shop to process a refund before cancellation.' })
   if (!['pending', 'confirmed', 'processing'].includes(order.status)) return res.status(409).json({ message: 'This order can no longer be cancelled.' })
   const cancelled = await Order.findOneAndUpdate(
     { _id: order._id, user: req.user._id, status: { $in: ['pending', 'confirmed', 'processing'] }, inventoryReserved: order.inventoryReserved },
@@ -848,43 +1001,165 @@ router.post('/payments/razorpay/order', authenticate, async (req, res) => {
   if (!order || order.user?.toString() !== req.user._id.toString()) return res.status(404).json({ message: 'Order not found.' })
   if (order.paymentMethod !== 'razorpay' || order.paymentStatus === 'paid') return res.status(400).json({ message: 'This order is not awaiting online payment.' })
   const gateway = new Razorpay({ key_id: config.razorpayKeyId, key_secret: config.razorpayKeySecret })
-  const razorpayOrder = await gateway.orders.create({ amount: Math.round(order.total * 100), currency: 'INR', receipt: order.orderNumber })
-  order.razorpayOrderId = razorpayOrder.id
-  await order.save()
-  res.json({ keyId: config.razorpayKeyId, razorpayOrderId: razorpayOrder.id, amount: razorpayOrder.amount, currency: razorpayOrder.currency })
+  const paymentResult = (razorpayOrder) => ({
+    keyId: config.razorpayKeyId,
+    razorpayOrderId: razorpayOrder.id,
+    amount: razorpayOrder.amount,
+    currency: razorpayOrder.currency,
+  })
+  if (order.razorpayOrderId) {
+    const existing = await gateway.orders.fetch(order.razorpayOrderId)
+    if (existing.amount !== Math.round(order.total * 100) || existing.currency !== 'INR') return res.status(409).json({ message: 'The existing payment session does not match this order.' })
+    return res.json(paymentResult(existing))
+  }
+  const lockStartedAt = new Date()
+  const lock = await Order.findOneAndUpdate({
+    _id: order._id,
+    user: req.user._id,
+    paymentStatus: 'pending',
+    razorpayOrderId: '',
+    $or: [{ razorpayOrderCreatingAt: null }, { razorpayOrderCreatingAt: { $lt: new Date(Date.now() - 120000) } }],
+  }, { $set: { razorpayOrderCreatingAt: lockStartedAt } }, { new: true })
+  if (!lock) {
+    const latest = await Order.findOne({ _id: order._id, user: req.user._id })
+    if (latest?.razorpayOrderId) {
+      const existing = await gateway.orders.fetch(latest.razorpayOrderId)
+      if (existing.amount === Math.round(latest.total * 100) && existing.currency === 'INR') return res.json(paymentResult(existing))
+    }
+    return res.status(409).json({ message: 'A payment session is already being created. Please retry in a moment.' })
+  }
+  let razorpayOrder
+  try {
+    razorpayOrder = await gateway.orders.create({ amount: Math.round(order.total * 100), currency: 'INR', receipt: order.orderNumber })
+    const saved = await Order.findOneAndUpdate(
+      { _id: order._id, user: req.user._id, razorpayOrderId: '', razorpayOrderCreatingAt: lockStartedAt },
+      { $set: { razorpayOrderId: razorpayOrder.id, razorpayOrderCreatingAt: null } },
+      { new: true },
+    )
+    if (!saved) return res.status(409).json({ message: 'The payment session could not be attached to this order. Contact support before retrying payment.' })
+  } catch (error) {
+    await Order.updateOne({ _id: order._id, user: req.user._id, razorpayOrderCreatingAt: lockStartedAt }, { $set: { razorpayOrderCreatingAt: null } })
+    throw error
+  }
+  res.json(paymentResult(razorpayOrder))
 })
 
 router.post('/payments/razorpay/verify', authenticate, async (req, res) => {
   const { orderId, razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body
-  if (![orderId, razorpay_order_id, razorpay_payment_id, razorpay_signature].every((value) => typeof value === 'string' && value.length > 0)) return res.status(400).json({ message: 'Payment verification details are incomplete.' })
+  if (![orderId, razorpay_order_id, razorpay_payment_id].every((value) => typeof value === 'string' && value.length > 0 && value.length <= 100) || typeof razorpay_signature !== 'string' || !/^[a-f0-9]{64}$/i.test(razorpay_signature)) return res.status(400).json({ message: 'Payment verification details are incomplete.' })
   if (!config.razorpayKeyId || !config.razorpayKeySecret) return res.status(503).json({ message: 'Payment verification is unavailable.' })
   const expected = crypto.createHmac('sha256', config.razorpayKeySecret).update(`${razorpay_order_id}|${razorpay_payment_id}`).digest('hex')
   const expectedBuffer = Buffer.from(expected)
   const providedBuffer = Buffer.from(razorpay_signature)
   if (expectedBuffer.length !== providedBuffer.length || !crypto.timingSafeEqual(expectedBuffer, providedBuffer)) return res.status(400).json({ message: 'Payment signature could not be verified.' })
-  const order = await Order.findById(orderId)
+  let order = await Order.findById(orderId)
   if (!order || order.user?.toString() !== req.user._id.toString() || order.razorpayOrderId !== razorpay_order_id || order.paymentMethod !== 'razorpay') return res.status(400).json({ message: 'Payment does not match this order.' })
   const gateway = new Razorpay({ key_id: config.razorpayKeyId, key_secret: config.razorpayKeySecret })
   const payment = await gateway.payments.fetch(razorpay_payment_id)
   if (payment.order_id !== razorpay_order_id || payment.amount !== Math.round(order.total * 100) || payment.currency !== 'INR' || payment.status !== 'captured') {
     return res.status(409).json({ message: 'The payment is not captured or does not match this order.' })
   }
-  let inventoryIssue = Boolean(order.inventoryIssue)
-  if (order.paymentStatus !== 'paid') {
-    const reserved = await reserveStock(order.items, order._id, req.user._id)
-    order.paymentStatus = 'paid'
-    order.razorpayPaymentId = razorpay_payment_id
-    order.inventoryReserved = reserved
-    order.inventoryIssue = reserved ? '' : 'Payment verified, but stock reservation needs manual resolution.'
-    order.status = 'pending'
-    inventoryIssue = !reserved
-    await order.save()
-    await notifyUser(order.user, 'payment_received', 'Payment received', `Payment for order ${order.orderNumber} was verified.`, `/orders?order=${order._id}`)
+  if (order.paymentStatus === 'paid' || order.paymentStatus === 'refunded') {
+    if (order.razorpayPaymentId === razorpay_payment_id) return res.json({ verified: true, inventoryIssue: Boolean(order.inventoryIssue), orderNumber: order.orderNumber })
+    if (order.razorpayPaymentId !== razorpay_payment_id) {
+      await Order.updateOne({ _id: order._id, duplicatePaymentId: '' }, { $set: { duplicatePaymentId: razorpay_payment_id } })
+      return res.status(409).json({ message: 'A second captured payment was detected for this order. Contact support and provide your order ID so the duplicate can be reconciled.' })
+    }
   }
-  res.json({ verified: true, inventoryIssue, orderNumber: order.orderNumber })
+  const claimed = await Order.findOneAndUpdate(
+    { _id: order._id, user: req.user._id, razorpayOrderId: razorpay_order_id, paymentStatus: { $nin: ['paid', 'refunded'] }, razorpayPaymentId: '' },
+    { $set: { paymentStatus: 'paid', razorpayPaymentId: razorpay_payment_id, inventoryReservationInProgress: true } },
+    { new: true },
+  )
+  if (!claimed) {
+    order = await Order.findById(order._id)
+    if (order?.razorpayPaymentId === razorpay_payment_id && ['paid', 'refunded'].includes(order.paymentStatus)) {
+      return res.json({ verified: true, inventoryIssue: Boolean(order.inventoryIssue || order.inventoryReservationInProgress), orderNumber: order.orderNumber })
+    }
+    if (order && order.paymentStatus === 'paid' && order.razorpayPaymentId !== razorpay_payment_id) {
+      await Order.updateOne({ _id: order._id, duplicatePaymentId: '' }, { $set: { duplicatePaymentId: razorpay_payment_id } })
+      return res.status(409).json({ message: 'A second captured payment was detected for this order. Contact support and provide your order ID so the duplicate can be reconciled.' })
+    }
+    return res.status(409).json({ message: 'This payment is already being verified or the order is no longer eligible for payment.' })
+  }
+  const cancelledOrder = ['cancelled', 'rejected'].includes(claimed.status)
+  let reserved = false
+  try {
+    reserved = cancelledOrder ? false : await reserveStock(claimed.items, claimed._id, req.user._id)
+  } catch (error) {
+    await Order.updateOne(
+      { _id: claimed._id, paymentStatus: 'paid', razorpayPaymentId: razorpay_payment_id },
+      { $set: { inventoryReservationInProgress: false, inventoryIssue: 'Payment verified, but inventory reservation needs manual resolution.' } },
+    )
+    throw error
+  }
+  const inventoryIssue = cancelledOrder
+    ? 'Payment was captured after this order was cancelled or rejected; administrator reconciliation is required.'
+    : reserved ? '' : 'Payment verified, but stock reservation needs manual resolution.'
+  await Order.updateOne(
+    { _id: claimed._id, paymentStatus: 'paid', razorpayPaymentId: razorpay_payment_id },
+    { $set: { inventoryReserved: reserved, inventoryReservationInProgress: false, inventoryIssue } },
+  )
+  await notifyUser(claimed.user, 'payment_received', 'Payment received', `Payment for order ${claimed.orderNumber} was verified.`, `/orders?order=${claimed._id}`)
+  res.json({ verified: true, inventoryIssue: Boolean(inventoryIssue), orderNumber: claimed.orderNumber })
 })
 
 router.use('/admin', authenticate, requireAdmin)
+
+function isSafeBannerPath(path) {
+  if (!path.startsWith('/') || path.startsWith('//') || path.includes('\\')) return false
+  const destination = new URL(path, 'https://unique-collection.invalid')
+  return destination.origin === 'https://unique-collection.invalid' && !/^\/(admin|api|qr)(\/|$)/i.test(destination.pathname)
+}
+
+router.get('/admin/banners', async (req, res) => {
+  const banners = await Banner.find().sort({ sortOrder: 1, createdAt: -1 }).lean()
+  res.json({ banners })
+})
+
+router.post('/admin/banners', async (req, res) => {
+  const parsed = bannerSchema.safeParse(req.body)
+  if (!parsed.success) return res.status(400).json({ message: parsed.error.issues[0]?.message || 'Please check the banner details.' })
+  if (!isSafeBannerPath(parsed.data.targetPath)) return res.status(400).json({ message: 'Banner destinations must be safe, same-site storefront paths.' })
+  const banner = await Banner.create(parsed.data)
+  res.status(201).json({ banner })
+})
+
+router.patch('/admin/banners/:id', async (req, res) => {
+  const parsed = bannerSchema.partial().safeParse(req.body)
+  if (!parsed.success) return res.status(400).json({ message: parsed.error.issues[0]?.message || 'Please check the banner details.' })
+  if (parsed.data.targetPath && !isSafeBannerPath(parsed.data.targetPath)) return res.status(400).json({ message: 'Banner destinations must be safe, same-site storefront paths.' })
+  const banner = await Banner.findByIdAndUpdate(req.params.id, parsed.data, { new: true, runValidators: true })
+  if (!banner) return res.status(404).json({ message: 'Banner not found.' })
+  res.json({ banner })
+})
+
+router.delete('/admin/banners/:id', async (req, res) => {
+  const banner = await Banner.findByIdAndDelete(req.params.id)
+  if (!banner) return res.status(404).json({ message: 'Banner not found.' })
+  res.json({ deleted: true })
+})
+
+router.get('/admin/delivery-policy', async (req, res) => {
+  const [policy, saved] = await Promise.all([
+    getDeliveryPolicy(),
+    DeliveryPolicy.findOne({ key: 'default' }).select('updatedAt changedBy').lean(),
+  ])
+  res.json({ policy: { ...policy, updatedAt: saved?.updatedAt || null, changedBy: saved?.changedBy || null } })
+})
+
+router.patch('/admin/delivery-policy', async (req, res) => {
+  const parsed = deliveryPolicySchema.partial().safeParse(req.body)
+  if (!parsed.success || !Object.keys(parsed.data || {}).length) return res.status(400).json({ message: parsed.error?.issues[0]?.message || 'Provide at least one valid delivery policy setting.' })
+  const current = await getDeliveryPolicy()
+  const policy = { ...current, ...parsed.data }
+  const saved = await DeliveryPolicy.findOneAndUpdate(
+    { key: 'default' },
+    { $set: { ...policy, changedBy: req.user._id } },
+    { new: true, upsert: true, runValidators: true, setDefaultsOnInsert: true },
+  ).lean()
+  res.json({ policy: { standardCharge: saved.standardCharge, freeDeliveryThreshold: saved.freeDeliveryThreshold, policyText: saved.policyText, updatedAt: saved.updatedAt } })
+})
 
 router.get('/admin/notifications', async (req, res) => {
   const [pendingOrders, lowStockProducts, openReturns] = await Promise.all([
@@ -1018,16 +1293,16 @@ router.get('/admin/qr-campaigns/:id/qr.png', async (req, res) => {
   res.type('png').setHeader('Content-Disposition', `attachment; filename="${campaign.slug}.png"`).send(png)
 })
 
+router.get('/admin/qr-campaigns/:id/qr.svg', async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ message: 'Invalid QR campaign.' })
+  const campaign = await QrCampaign.findById(req.params.id).lean()
+  if (!campaign) return res.status(404).json({ message: 'QR campaign not found.' })
+  const svg = await QRCode.toString(campaignQrUrl(campaign.slug), { type: 'svg', width: 720, margin: 3, errorCorrectionLevel: 'H' })
+  res.type('image/svg+xml').setHeader('Content-Disposition', `attachment; filename="${campaign.slug}.svg"`).send(svg)
+})
+
 router.get('/admin/qr-campaigns/:id/qr.pdf', async (req, res) => {
   if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ message: 'Invalid QR campaign.' })
-
-  router.get('/admin/qr-campaigns/:id/qr.svg', async (req, res) => {
-    if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ message: 'Invalid QR campaign.' })
-    const campaign = await QrCampaign.findById(req.params.id).lean()
-    if (!campaign) return res.status(404).json({ message: 'QR campaign not found.' })
-    const svg = await QRCode.toString(campaignQrUrl(campaign.slug), { type: 'svg', width: 720, margin: 3, errorCorrectionLevel: 'H' })
-    res.type('image/svg+xml').setHeader('Content-Disposition', `attachment; filename="${campaign.slug}.svg"`).send(svg)
-  })
   const campaign = await QrCampaign.findById(req.params.id).lean()
   if (!campaign) return res.status(404).json({ message: 'QR campaign not found.' })
   const url = campaignQrUrl(campaign.slug)
@@ -1310,11 +1585,99 @@ router.get('/admin/orders', async (req, res) => {
   res.json({ orders })
 })
 
+router.post('/admin/orders/:id/refund', async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ message: 'Invalid order.' })
+  const parsed = refundOrderSchema.safeParse(req.body)
+  if (!parsed.success) return res.status(400).json({ message: 'Provide a refund reason between 3 and 500 characters.' })
+  if (!config.razorpayKeyId || !config.razorpayKeySecret) return res.status(503).json({ message: 'Razorpay refunds are not configured.' })
+  const order = await Order.findById(req.params.id)
+  if (!order) return res.status(404).json({ message: 'Order not found.' })
+  if (order.paymentMethod !== 'razorpay' || order.paymentStatus !== 'paid' || !order.razorpayPaymentId) return res.status(409).json({ message: 'Only captured Razorpay payments can be refunded here.' })
+  if (order.status === 'delivered') return res.status(409).json({ message: 'Use the customer return request workflow for a delivered order.' })
+  if (order.inventoryReservationInProgress) return res.status(409).json({ message: 'Payment inventory reconciliation is still in progress.' })
+  if (order.razorpayRefundStatus === 'pending' || order.razorpayRefundStatus === 'processed') return res.status(409).json({ message: 'A refund is already pending or has been processed for this order.' })
+  const lockedOrder = await Order.findOneAndUpdate(
+    {
+      _id: order._id,
+      status: order.status,
+      paymentStatus: 'paid',
+      razorpayPaymentId: order.razorpayPaymentId,
+      razorpayRefundStatus: { $in: ['', 'failed'] },
+      inventoryReservationInProgress: false,
+    },
+    { $set: { razorpayRefundStatus: 'pending', razorpayRefundReason: parsed.data.reason } },
+    { new: true },
+  )
+  if (!lockedOrder) return res.status(409).json({ message: 'This order or its refund status changed. Refresh and try again.' })
+  const gateway = new Razorpay({ key_id: config.razorpayKeyId, key_secret: config.razorpayKeySecret })
+  let refund
+  try {
+    refund = await gateway.payments.refund(lockedOrder.razorpayPaymentId, {
+      amount: Math.round(lockedOrder.total * 100),
+      notes: { orderNumber: lockedOrder.orderNumber, reason: parsed.data.reason },
+    })
+  } catch (error) {
+    console.error(`Razorpay did not confirm the refund request for ${lockedOrder.orderNumber}:`, error)
+    return res.status(502).json({ message: 'Razorpay did not confirm the refund request. The order is locked for reconciliation; check the Razorpay dashboard before retrying.' })
+  }
+  if (
+    refund.payment_id !== lockedOrder.razorpayPaymentId
+    || refund.amount !== Math.round(lockedOrder.total * 100)
+    || !['processed', 'pending', 'failed'].includes(refund.status)
+    || typeof refund.id !== 'string'
+  ) {
+    console.error(`Razorpay returned an unexpected refund result for ${lockedOrder.orderNumber}.`)
+    return res.status(502).json({ message: 'Razorpay returned an unexpected refund result. The order is locked for manual reconciliation.' })
+  }
+  const result = await applyRazorpayRefund(order, refund, parsed.data.reason, req.user._id)
+  if (!result) return res.status(409).json({ message: 'Razorpay returned a refund, but the order record could not be updated. Contact support with the refund reference.' })
+  if (refund.status === 'failed') return res.status(502).json({ message: 'Razorpay reported that the refund failed. No refund was recorded as complete; review the gateway result before retrying.' })
+  res.json({
+    order: result.order,
+    message: refund.status === 'processed' ? 'Razorpay confirmed the refund.' : 'Razorpay accepted the refund request; it is still pending.',
+    ...(result.inventoryWarning ? { inventoryWarning: result.inventoryWarning } : {}),
+  })
+})
+
+router.post('/admin/orders/:id/refund/reconcile', async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ message: 'Invalid order.' })
+  const parsed = refundReconciliationSchema.safeParse(req.body)
+  if (!parsed.success) return res.status(400).json({ message: 'Enter the refund reference shown in Razorpay.' })
+  if (!config.razorpayKeyId || !config.razorpayKeySecret) return res.status(503).json({ message: 'Razorpay refunds are not configured.' })
+  const order = await Order.findById(req.params.id)
+  if (!order) return res.status(404).json({ message: 'Order not found.' })
+  if (order.paymentMethod !== 'razorpay' || order.paymentStatus !== 'paid' || order.razorpayRefundStatus !== 'pending') return res.status(409).json({ message: 'This order does not have a pending Razorpay refund to reconcile.' })
+  if (order.razorpayRefundId && order.razorpayRefundId !== parsed.data.refundId) return res.status(409).json({ message: 'The refund reference does not match the one already stored for this order.' })
+  const gateway = new Razorpay({ key_id: config.razorpayKeyId, key_secret: config.razorpayKeySecret })
+  let refund
+  try {
+    refund = await gateway.refunds.fetch(parsed.data.refundId)
+  } catch (error) {
+    console.error(`Could not reconcile Razorpay refund for ${order.orderNumber}:`, error)
+    return res.status(502).json({ message: 'Razorpay could not confirm that refund reference. The order remains locked for reconciliation.' })
+  }
+  if (
+    refund.id !== parsed.data.refundId
+    || refund.payment_id !== order.razorpayPaymentId
+    || refund.amount !== Math.round(order.total * 100)
+    || !['processed', 'pending', 'failed'].includes(refund.status)
+  ) return res.status(409).json({ message: 'That Razorpay refund does not match this order and amount.' })
+  const result = await applyRazorpayRefund(order, refund, order.razorpayRefundReason || 'Administrator reconciliation', req.user._id)
+  if (!result) return res.status(409).json({ message: 'The refund state changed during reconciliation. Refresh the order and try again.' })
+  if (refund.status === 'failed') return res.status(502).json({ message: 'Razorpay confirmed that this refund failed. Review the gateway before retrying.' })
+  res.json({
+    order: result.order,
+    message: refund.status === 'processed' ? 'Razorpay confirmed the refund.' : 'Razorpay confirms the refund is still pending.',
+    ...(result.inventoryWarning ? { inventoryWarning: result.inventoryWarning } : {}),
+  })
+})
+
 router.post('/admin/orders/:id/approve', async (req, res) => {
   if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ message: 'Invalid order.' })
   const order = await Order.findById(req.params.id)
   if (!order) return res.status(404).json({ message: 'Order not found.' })
   if (order.status !== 'pending') return res.status(409).json({ message: 'Only pending orders can be approved.' })
+  if (order.inventoryReservationInProgress) return res.status(409).json({ message: 'Payment inventory reconciliation is still in progress.' })
   if (order.paymentMethod === 'razorpay' && order.paymentStatus !== 'paid') return res.status(409).json({ message: 'Verify online payment before approving this order.' })
 
   let reservedHere = false
@@ -1342,6 +1705,7 @@ router.post('/admin/orders/:id/reject', async (req, res) => {
   const order = await Order.findById(req.params.id)
   if (!order) return res.status(404).json({ message: 'Order not found.' })
   if (order.status !== 'pending') return res.status(409).json({ message: 'Only pending orders can be rejected.' })
+  if (order.paymentStatus === 'paid' || order.inventoryReservationInProgress) return res.status(409).json({ message: 'This order has an online payment. Refund it before rejecting the order.' })
   const rejected = await Order.findOneAndUpdate(
     { _id: order._id, status: 'pending' },
     { $set: { status: 'rejected', rejectedAt: new Date(), rejectionReason: parsed.data.reason }, $push: { statusHistory: { status: 'rejected', note: parsed.data.reason } } },
@@ -1370,6 +1734,8 @@ router.patch('/admin/orders/:id', async (req, res) => {
   const order = await Order.findById(req.params.id)
   if (!order) return res.status(404).json({ message: 'Order not found.' })
   if (!transitions[order.status]?.includes(req.body.status)) return res.status(409).json({ message: 'This order cannot move to that status.' })
+  if (order.inventoryReservationInProgress) return res.status(409).json({ message: 'Payment inventory reconciliation is still in progress.' })
+  if (req.body.status === 'cancelled' && (order.paymentStatus === 'paid' || order.inventoryReservationInProgress)) return res.status(409).json({ message: 'Refund the online payment before cancelling this order.' })
   const changes = { status: req.body.status }
   if (req.body.status === 'delivered') changes.deliveredAt = new Date()
   if (req.body.status === 'cancelled' && order.inventoryReserved) changes.inventoryReserved = false

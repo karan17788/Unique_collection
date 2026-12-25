@@ -55,10 +55,34 @@ function whatsappTo(number, message) {
   window.open(whatsappUrl(phone, message), '_blank', 'noopener,noreferrer')
 }
 
+function createRequestKey() {
+  if (globalThis.crypto?.randomUUID) return globalThis.crypto.randomUUID()
+  if (!globalThis.crypto?.getRandomValues) throw new Error('Secure checkout retries require a browser with cryptographic random support.')
+  const bytes = globalThis.crypto.getRandomValues(new Uint8Array(16))
+  bytes[6] = (bytes[6] & 0x0f) | 0x40
+  bytes[8] = (bytes[8] & 0x3f) | 0x80
+  const hex = [...bytes].map((byte) => byte.toString(16).padStart(2, '0')).join('')
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
+}
+
+function getSessionRequestKey(storageKey, fingerprint) {
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(storageKey) || 'null')
+    if (saved?.fingerprint === fingerprint && typeof saved.key === 'string') return saved.key
+    const key = createRequestKey()
+    sessionStorage.setItem(storageKey, JSON.stringify({ fingerprint, key }))
+    return key
+  } catch (error) {
+    console.warn('Could not restore a checkout retry key:', error)
+    return createRequestKey()
+  }
+}
+
 function App() {
   const { user } = useAuth()
   const location = useLocation()
   const [products, setProducts] = useState(initialProducts)
+  const [catalogError, setCatalogError] = useState('')
   const [cart, setCart] = useState(() => JSON.parse(localStorage.getItem('uc-cart') || '[]'))
   const [wishlist, setWishlist] = useState(() => JSON.parse(localStorage.getItem('uc-wishlist') || '[]'))
   const [menuOpen, setMenuOpen] = useState(false)
@@ -68,7 +92,9 @@ function App() {
   const [installPrompt, setInstallPrompt] = useState(null)
 
   useEffect(() => {
-    api.get('/products').then(({ data }) => { if (data.products?.length) setProducts(data.products) }).catch(() => {})
+    api.get('/products')
+      .then(({ data }) => { setProducts(data.products || []); setCatalogError('') })
+      .catch((requestError) => setCatalogError(requestError.response?.data?.message || 'The product catalog could not be loaded. Please try again shortly.'))
   }, [])
   useEffect(() => localStorage.setItem('uc-cart', JSON.stringify(cart)), [cart])
   useEffect(() => localStorage.setItem('uc-wishlist', JSON.stringify(wishlist)), [wishlist])
@@ -150,6 +176,7 @@ function App() {
   return <div className="min-h-screen bg-cream text-ink">
     <div className="announcement">Thoughtfully chosen pieces <span>— made for your everyday</span></div>
     <Header {...{ cartCount, menuOpen, setMenuOpen, searchOpen, setSearchOpen, searchQuery, setSearchQuery }} />
+    {catalogError && <p className="catalog-load-error" role="alert">{catalogError}</p>}
     {searchOpen && <SearchBar query={searchQuery} setQuery={setSearchQuery} products={products} onClose={() => setSearchOpen(false)} />}
     <Routes>
       <Route path="/" element={<Home {...shared} />} />
@@ -184,6 +211,7 @@ function App() {
 const adminSections = [
   { id: 'dashboard', label: 'Dashboard', path: '/admin/dashboard', icon: LayoutDashboard },
   { id: 'products', label: 'Products', path: '/admin/products', icon: Package },
+  { id: 'banners', label: 'Website banners', path: '/admin/banners', icon: Sparkles },
   { id: 'categories', label: 'Categories', path: '/admin/categories', icon: Tags },
   { id: 'orders', label: 'Orders', path: '/admin/orders', icon: ClipboardList },
   { id: 'customers', label: 'Customers', path: '/admin/customers', icon: UsersRound },
@@ -342,15 +370,18 @@ function SearchBar({ query, setQuery, products, onClose }) {
 function Home(props) {
   const { products, addToCart, wishlist, toggleWishlist } = props
   const [bestSellers, setBestSellers] = useState([])
+  const [banners, setBanners] = useState([])
   const recentlyViewed = useRecentlyViewed(products)
   useEffect(() => {
     api.get('/products/best-sellers').then(({ data }) => setBestSellers(data.products || [])).catch(() => setBestSellers([]))
+    api.get('/banners').then(({ data }) => setBanners(data.banners || [])).catch(() => setBanners([]))
   }, [])
+  const banner = banners[0]
   return <main>
     <section className="hero">
-      <img src="https://images.unsplash.com/photo-1483985988355-763728e1935b?auto=format&fit=crop&w=2200&q=90" alt="New-season fashion collection" />
+      <img src={banner?.image || 'https://images.unsplash.com/photo-1483985988355-763728e1935b?auto=format&fit=crop&w=2200&q=90'} alt={banner?.title || 'New-season fashion collection'} />
       <div className="hero-shade"></div>
-      <div className="hero-copy"><span className="eyebrow light-eyebrow">THE NEW SEASON, YOUR WAY</span><h1>Style that<br /><em>speaks for you.</em></h1><p>Thoughtfully chosen pieces for your everyday, and every version of you.</p><div className="hero-actions"><Link className="button button-light" to="/category/Women's%20Fashion">Shop Women <ArrowRight size={17} /></Link><Link className="hero-secondary-link" to="/category/Men's%20Fashion">Shop Men</Link></div></div>
+      <div className="hero-copy"><span className="eyebrow light-eyebrow">{banner ? 'A NOTE FROM UNIQUE COLLECTION' : 'THE NEW SEASON, YOUR WAY'}</span><h1>{banner?.title || <>Style that<br /><em>speaks for you.</em></>}</h1><p>{banner?.subtitle || 'Thoughtfully chosen pieces for your everyday, and every version of you.'}</p><div className="hero-actions"><Link className="button button-light" to={banner?.targetPath || "/category/Women's%20Fashion"}>{banner?.buttonText || 'Shop Women'} <ArrowRight size={17} /></Link>{!banner && <Link className="hero-secondary-link" to="/category/Men's%20Fashion">Shop Men</Link>}</div></div>
       <div className="hero-index">01 <span></span> 03</div>
     </section>
     <section className="intro strip">
@@ -690,8 +721,20 @@ function Cart({ cart, products, changeCart, updateCartOption, removeCart, setCar
   const [whatsappLoading, setWhatsappLoading] = useState(false)
   const [whatsappError, setWhatsappError] = useState('')
   const [whatsappOrder, setWhatsappOrder] = useState(null)
+  const [deliveryPolicy, setDeliveryPolicy] = useState(null)
+  const [deliveryPolicyError, setDeliveryPolicyError] = useState('')
   const [customer, setCustomer] = useState({ name: '', mobile: '', whatsapp: '', address: '', city: '', state: '', pincode: '', notes: '' })
+  const cartFingerprint = JSON.stringify(cart.map(({ productId, quantity, size, color }) => ({ productId, quantity, size, color })))
+  const [whatsappIdempotencyKey, setWhatsappIdempotencyKey] = useState(() => getSessionRequestKey('uc-whatsapp-idempotency', cartFingerprint))
   const subtotal = cart.reduce((sum, item) => sum + item.price * item.quantity, 0)
+  useEffect(() => {
+    api.get('/delivery-policy')
+      .then(({ data }) => { setDeliveryPolicy(data.policy); setDeliveryPolicyError('') })
+      .catch((requestError) => setDeliveryPolicyError(requestError.response?.data?.message || 'Delivery charges could not be loaded.'))
+  }, [])
+  useEffect(() => {
+    if (cart.length) setWhatsappIdempotencyKey(getSessionRequestKey('uc-whatsapp-idempotency', cartFingerprint))
+  }, [cartFingerprint])
   useEffect(() => {
     if (!user) return
     const address = user.addresses?.find((item) => item.isDefault) || user.addresses?.[0]
@@ -717,6 +760,7 @@ function Cart({ cart, products, changeCart, updateCartOption, removeCart, setCar
       const { data } = await api.post('/orders/whatsapp', {
         customer,
         items: cart.map(({ productId, quantity, size, color }) => ({ product: productId, quantity, size, color })),
+        idempotencyKey: whatsappIdempotencyKey,
       })
       order = data.order
     } catch (error) {
@@ -725,9 +769,10 @@ function Cart({ cart, products, changeCart, updateCartOption, removeCart, setCar
       setWhatsappLoading(false)
       return
     }
-    const message = `Hello UNIQUE COLLECTION! I placed order ${order.orderNumber}.\n${order.items.map((item) => `• ${item.name} — ${item.quantity} × ${formatPrice(item.price)} | Size ${item.size} | ${item.color}`).join('\n')}\n\nTotal: ${formatPrice(order.total)}\nStatus: PENDING`
+    const message = `Hello UNIQUE COLLECTION! I placed order ${order.orderNumber}.\n${order.items.map((item) => `• ${item.name} — ${item.quantity} × ${formatPrice(item.price)} | Size ${item.size} | ${item.color}`).join('\n')}\n\nSubtotal: ${formatPrice(order.subtotal)}\nDelivery: ${formatPrice(order.deliveryCharges)}\nTotal: ${formatPrice(order.total)}\nStatus: PENDING`
     const link = whatsappUrl(waNumber, message)
     setCart([])
+    sessionStorage.removeItem('uc-whatsapp-idempotency')
     let opened = Boolean(chatWindow)
     if (chatWindow) {
       try {
@@ -741,7 +786,11 @@ function Cart({ cart, products, changeCart, updateCartOption, removeCart, setCar
     setWhatsappOrder({ orderNumber: order.orderNumber, link, opened })
     setWhatsappLoading(false)
   }
-  return <main className="cart-page"><div className="page-title"><span className="eyebrow">YOUR EDIT</span><h1>Your bag <span>({cart.reduce((n, i) => n + i.quantity, 0)})</span></h1></div>{!cart.length && !whatsappOrder ? <div className="empty-state"><ShoppingBag size={36} /><h2>It's a little empty here.</h2><p>Find something that feels like you.</p><Link to="/shop" className="button button-dark">Explore the collection</Link></div> : whatsappOrder ? <div className="whatsapp-order-success"><span className="eyebrow">ORDER SAVED · PENDING APPROVAL</span><h2>Thank you for your order.</h2><p>Order ID <b>{whatsappOrder.orderNumber}</b> is now recorded. {whatsappOrder.opened ? 'WhatsApp has opened with your order details; press Send there to message the shop.' : 'Your browser blocked the WhatsApp pop-up. Use the button below to open your pre-filled message.'}</p><a className="button button-dark" href={whatsappOrder.link} target="_blank" rel="noreferrer">Open WhatsApp message <ArrowUpRight size={16} /></a><Link to={`/order-confirmation/${whatsappOrder.orderNumber}`} className="text-link">Track this order <ArrowRight size={16} /></Link></div> : <div className="cart-layout"><div className="cart-items">{cart.map((item) => { const product = products.find((entry) => entry._id === item.productId); const path = product ? productPath(product) : `/product/${item.productId}`; return <div className="cart-item" key={item.key}><Link to={path}><img src={item.image} alt={item.name} /></Link><div className="cart-item-info"><Link to={path} className="cart-item-name">{item.name}</Link><div className="cart-options"><label>Size<select value={item.size} onChange={(e) => updateCartOption(item.key, 'size', e.target.value)}>{(product?.sizes || [item.size]).map((size) => <option key={size}>{size}</option>)}</select></label><label>Colour<select value={item.color} onChange={(e) => updateCartOption(item.key, 'color', e.target.value)}>{(product?.colors || [item.color]).map((color) => <option key={color}>{color}</option>)}</select></label></div><b>{formatPrice(item.price)}</b><div className="cart-quantity"><button onClick={() => changeCart(item.key, -1)} aria-label="Decrease quantity"><Minus size={13} /></button><span>{item.quantity}</span><button onClick={() => changeCart(item.key, 1)} aria-label="Increase quantity"><Plus size={13} /></button><button className="remove-item" onClick={() => removeCart(item.key)}>Remove</button></div></div><b className="cart-line-price">{formatPrice(item.price * item.quantity)}</b></div> })}</div><aside className="order-summary"><h2>Order summary</h2><div><span>Subtotal</span><b>{formatPrice(subtotal)}</b></div><div><span>Delivery</span><span>Calculated at checkout</span></div><div className="summary-total"><b>Total</b><strong>{formatPrice(subtotal)}</strong></div><p>Taxes included. Delivery details at checkout.</p><Link to="/checkout" className="button button-dark checkout-button">Continue to checkout <ArrowRight size={17} /></Link><button className="whatsapp-order" onClick={() => { setWhatsappError(''); setWhatsappOrder(null); setShowWhatsappForm(true) }}>Order on WhatsApp <ArrowUpRight size={16} /></button><Link to="/shop" className="continue-shopping"><ArrowLeft size={15} /> Continue shopping</Link></aside></div>}
+  const estimatedDelivery = deliveryPolicy
+    ? deliveryPolicy.freeDeliveryThreshold > 0 && subtotal >= deliveryPolicy.freeDeliveryThreshold ? 0 : deliveryPolicy.standardCharge
+    : null
+  const estimatedTotal = subtotal + (estimatedDelivery || 0)
+  return <main className="cart-page"><div className="page-title"><span className="eyebrow">YOUR EDIT</span><h1>Your bag <span>({cart.reduce((n, i) => n + i.quantity, 0)})</span></h1></div>{!cart.length && !whatsappOrder ? <div className="empty-state"><ShoppingBag size={36} /><h2>It's a little empty here.</h2><p>Find something that feels like you.</p><Link to="/shop" className="button button-dark">Explore the collection</Link></div> : whatsappOrder ? <div className="whatsapp-order-success"><span className="eyebrow">ORDER SAVED · PENDING APPROVAL</span><h2>Thank you for your order.</h2><p>Order ID <b>{whatsappOrder.orderNumber}</b> is now recorded. {whatsappOrder.opened ? 'WhatsApp has opened with your order details; press Send there to message the shop.' : 'Your browser blocked the WhatsApp pop-up. Use the button below to open your pre-filled message.'}</p><a className="button button-dark" href={whatsappOrder.link} target="_blank" rel="noreferrer">Open WhatsApp message <ArrowUpRight size={16} /></a><Link to={`/order-confirmation/${whatsappOrder.orderNumber}`} className="text-link">Track this order <ArrowRight size={16} /></Link></div> : <div className="cart-layout"><div className="cart-items">{cart.map((item) => { const product = products.find((entry) => entry._id === item.productId); const path = product ? productPath(product) : `/product/${item.productId}`; return <div className="cart-item" key={item.key}><Link to={path}><img src={item.image} alt={item.name} /></Link><div className="cart-item-info"><Link to={path} className="cart-item-name">{item.name}</Link><div className="cart-options"><label>Size<select value={item.size} onChange={(e) => updateCartOption(item.key, 'size', e.target.value)}>{(product?.sizes || [item.size]).map((size) => <option key={size}>{size}</option>)}</select></label><label>Colour<select value={item.color} onChange={(e) => updateCartOption(item.key, 'color', e.target.value)}>{(product?.colors || [item.color]).map((color) => <option key={color}>{color}</option>)}</select></label></div><b>{formatPrice(item.price)}</b><div className="cart-quantity"><button onClick={() => changeCart(item.key, -1)} aria-label="Decrease quantity"><Minus size={13} /></button><span>{item.quantity}</span><button onClick={() => changeCart(item.key, 1)} aria-label="Increase quantity"><Plus size={13} /></button><button className="remove-item" onClick={() => removeCart(item.key)}>Remove</button></div></div><b className="cart-line-price">{formatPrice(item.price * item.quantity)}</b></div> })}</div><aside className="order-summary"><h2>Order summary</h2><div><span>Subtotal</span><b>{formatPrice(subtotal)}</b></div><div><span>Delivery</span><b>{estimatedDelivery === null ? 'Checking…' : estimatedDelivery === 0 ? 'FREE' : formatPrice(estimatedDelivery)}</b></div>{deliveryPolicy?.freeDeliveryThreshold > 0 && <p>Free delivery on orders of {formatPrice(deliveryPolicy.freeDeliveryThreshold)} or more.</p>}{deliveryPolicyError && <p className="form-error" role="alert">{deliveryPolicyError}</p>}<div className="summary-total"><b>Estimated total</b><strong>{formatPrice(estimatedTotal)}</strong></div><p>Final delivery charges are confirmed at checkout using current product prices.</p><Link to="/checkout" className="button button-dark checkout-button">Continue to checkout <ArrowRight size={17} /></Link><button className="whatsapp-order" onClick={() => { setWhatsappError(''); setWhatsappOrder(null); setShowWhatsappForm(true) }}>Order on WhatsApp <ArrowUpRight size={16} /></button><Link to="/shop" className="continue-shopping"><ArrowLeft size={15} /> Continue shopping</Link></aside></div>}
     {showWhatsappForm && <div className="whatsapp-order-overlay"><section className="whatsapp-order-dialog" role="dialog" aria-modal="true" aria-labelledby="whatsapp-order-title"><button type="button" className="whatsapp-dialog-close" onClick={() => setShowWhatsappForm(false)} aria-label="Close">×</button><span className="eyebrow">WHATSAPP ORDER</span><h2 id="whatsapp-order-title">Where should we deliver?</h2><p>Your order is saved in our system before WhatsApp opens. We'll confirm it after reviewing availability.</p><form className="whatsapp-order-form" onSubmit={submitWhatsappOrder}><label>Full name<input required minLength="2" maxLength="100" value={customer.name} onChange={(event) => setCustomer({ ...customer, name: event.target.value })} /></label><label>Mobile number<input required pattern="[0-9+ ()-]{10,16}" value={customer.mobile} onChange={(event) => setCustomer({ ...customer, mobile: event.target.value })} /></label><label>WhatsApp number<input required pattern="[0-9+ ()-]{10,16}" value={customer.whatsapp} onChange={(event) => setCustomer({ ...customer, whatsapp: event.target.value })} /></label><label className="wide">Delivery address<input required minLength="8" maxLength="500" value={customer.address} onChange={(event) => setCustomer({ ...customer, address: event.target.value })} /></label><label>City<input required minLength="2" value={customer.city} onChange={(event) => setCustomer({ ...customer, city: event.target.value })} /></label><label>State<input required minLength="2" value={customer.state} onChange={(event) => setCustomer({ ...customer, state: event.target.value })} /></label><label>PIN code<input required pattern="[0-9]{6}" value={customer.pincode} onChange={(event) => setCustomer({ ...customer, pincode: event.target.value })} /></label><label className="wide">Order notes (optional)<textarea maxLength="1000" rows="2" value={customer.notes} onChange={(event) => setCustomer({ ...customer, notes: event.target.value })} /></label>{whatsappError && <p className="form-error wide" role="alert">{whatsappError}</p>}<button className="button button-dark wide" disabled={whatsappLoading}>{whatsappLoading ? 'Saving order…' : 'Save order & open WhatsApp'} <ArrowUpRight size={16} /></button></form></section></div>}
   </main>
 }
@@ -756,10 +805,32 @@ function Checkout({ cart, setCart }) {
   const [coupon, setCoupon] = useState(null)
   const [couponError, setCouponError] = useState('')
   const [couponLoading, setCouponLoading] = useState(false)
-  const subtotal = cart.reduce((sum, item) => sum + item.price * item.quantity, 0)
-  const total = subtotal - (coupon?.discount || 0)
+  const [quote, setQuote] = useState(null)
+  const [quoteError, setQuoteError] = useState('')
+  const [quoteLoading, setQuoteLoading] = useState(true)
+  const cartFingerprint = JSON.stringify(cart.map(({ productId, quantity, size, color }) => ({ productId, quantity, size, color })))
+  const [idempotencyKey, setIdempotencyKey] = useState(() => getSessionRequestKey('uc-checkout-idempotency', cartFingerprint))
   const [form, setForm] = useState({ name: '', mobile: '', whatsapp: '', address: '', city: '', state: '', pincode: '', notes: '' })
   const [selectedAddressId, setSelectedAddressId] = useState('')
+  useEffect(() => {
+    if (cart.length) setIdempotencyKey(getSessionRequestKey('uc-checkout-idempotency', cartFingerprint))
+  }, [cartFingerprint])
+  useEffect(() => {
+    let active = true
+    setQuote(null)
+    setQuoteError('')
+    setQuoteLoading(true)
+    api.post('/checkout/quote', {
+      items: cart.map(({ productId, quantity, size, color }) => ({ product: productId, quantity, size, color })),
+      couponCode: coupon?.coupon?.code || '',
+    })
+      .then(({ data }) => { if (active) setQuote(data) })
+      .catch((requestError) => { if (active) setQuoteError(requestError.response?.data?.message || 'Your checkout total could not be calculated.') })
+      .finally(() => { if (active) setQuoteLoading(false) })
+    return () => { active = false }
+  }, [cart, coupon?.coupon?.code])
+  const subtotal = quote?.subtotal ?? 0
+  const total = quote?.total ?? 0
   useEffect(() => {
     const address = user?.addresses?.find((item) => item.isDefault) || user?.addresses?.[0]
     if (!address) return
@@ -813,16 +884,23 @@ function Checkout({ cart, setCart }) {
     if (!cart.length) return setError('Your bag is empty.')
     setError(''); setLoading(true)
     try {
-      const { data } = await api.post('/orders', { customer: form, items: cart.map(({ productId, quantity, size, color }) => ({ product: productId, quantity, size, color })), paymentMethod, couponCode: coupon?.code || '' })
+      const { data } = await api.post('/orders', { customer: form, items: cart.map(({ productId, quantity, size, color }) => ({ product: productId, quantity, size, color })), paymentMethod, couponCode: coupon?.coupon?.code || '', idempotencyKey })
       if (paymentMethod === 'razorpay') {
+        if (data.order.paymentStatus === 'paid' || data.order.paymentStatus === 'refunded') {
+          setCart([])
+          sessionStorage.removeItem('uc-checkout-idempotency')
+          navigate(`/order-confirmation/${data.order.orderNumber}`)
+          return
+        }
         if (!window.Razorpay) throw new Error('Online payment is unavailable right now. Please choose COD or WhatsApp.')
         const { data: payment } = await api.post('/payments/razorpay/order', { orderId: data.order._id })
         const razorpay = new window.Razorpay({ key: payment.keyId, amount: payment.amount, currency: payment.currency, name: 'UNIQUE COLLECTION', description: `Order ${data.order.orderNumber}`, order_id: payment.razorpayOrderId, handler: async (response) => {
-          try { await api.post('/payments/razorpay/verify', { ...response, orderId: data.order._id }); setCart([]); navigate(`/order-confirmation/${data.order.orderNumber}`) } catch { setError('Payment verification failed. Your payment has not been marked successful. Contact support with your order ID.') }
+          try { await api.post('/payments/razorpay/verify', { ...response, orderId: data.order._id }); setCart([]); sessionStorage.removeItem('uc-checkout-idempotency'); navigate(`/order-confirmation/${data.order.orderNumber}`) } catch (verificationError) { setError(verificationError.response?.data?.message || 'Payment verification failed. Your payment has not been marked successful. Contact support with your order ID.') }
         }, modal: { ondismiss: () => setError('Payment was not completed. Your order is still pending payment.') } })
         razorpay.open()
       } else {
         setCart([])
+        sessionStorage.removeItem('uc-checkout-idempotency')
         navigate(`/order-confirmation/${data.order.orderNumber}${paymentMethod === 'upi' ? `?payment=upi&amount=${data.order.total}` : ''}`)
       }
     } catch (err) { setError(err.response?.data?.message || err.message || 'We could not place your order. Please try again.') }
@@ -838,12 +916,12 @@ function Checkout({ cart, setCart }) {
           <div className="form-grid">
             {user?.addresses?.length > 0 && <label className="wide">Use a saved address<select value={selectedAddressId} onChange={(event) => selectAddress(event.target.value)}><option value="">Enter a new address</option>{user.addresses.map((address) => <option key={address._id} value={address._id}>{address.label} · {address.city}{address.isDefault ? ' (Default)' : ''}</option>)}</select></label>}
             <label className="wide">Full name<input name="name" required value={form.name} onChange={update} autoComplete="name" /></label>
-            <label>Mobile number<input name="mobile" required pattern="[0-9+ ()-]{10,16}" value={form.mobile} onChange={update} autoComplete="tel" /></label>
-            <label>WhatsApp number<input name="whatsapp" required pattern="[0-9+ ()-]{10,16}" value={form.whatsapp} onChange={update} /></label>
+            <label>Mobile number<input name="mobile" required pattern="[0-9+ \(\)\-]{10,16}" value={form.mobile} onChange={update} autoComplete="tel" /></label>
+            <label>WhatsApp number<input name="whatsapp" required pattern="[0-9+ \(\)\-]{10,16}" value={form.whatsapp} onChange={update} /></label>
             <label className="wide">Complete delivery address<textarea name="address" required rows="3" value={form.address} onChange={update} autoComplete="street-address" /></label>
             <label>City<input name="city" required value={form.city} onChange={update} autoComplete="address-level2" /></label>
             <label>State<input name="state" required value={form.state} onChange={update} autoComplete="address-level1" /></label>
-            <label>PIN code<input name="pincode" required pattern="[0-9]{6}" value={form.pincode} onChange={update} autoComplete="postal-code" /></label>
+            <label>PIN code<input name="pincode" required inputMode="numeric" maxLength="6" pattern="[0-9]{6}" value={form.pincode} onChange={update} autoComplete="postal-code" /></label>
             <label className="wide">Order notes <span className="optional">(optional)</span><textarea name="notes" rows="2" value={form.notes} onChange={update} /></label>
           </div>
         </section>
@@ -865,10 +943,16 @@ function Checkout({ cart, setCart }) {
           {coupon && <p className="coupon-success">{coupon.coupon.code} applied · You save {formatPrice(coupon.discount)} <button type="button" onClick={() => { setCoupon(null); setCouponCode('') }}>Remove</button></p>}
           {couponError && <p className="form-error" role="alert">{couponError}</p>}
         </div>
-        <div className="order-summary-lines"><span>Subtotal <b>{formatPrice(subtotal)}</b></span>{coupon && <span>Discount <b>−{formatPrice(coupon.discount)}</b></span>}<span>Delivery <b>Calculated at checkout</b></span></div>
+        <div className="order-summary-lines">
+          <span>Subtotal <b>{quoteLoading ? 'Calculating…' : formatPrice(subtotal)}</b></span>
+          {coupon && <span>Discount <b>−{formatPrice(quote?.discount ?? coupon.discount)}</b></span>}
+          <span>Delivery <b>{quoteLoading ? 'Calculating…' : quote?.deliveryCharges === 0 ? 'FREE' : formatPrice(quote?.deliveryCharges || 0)}</b></span>
+        </div>
+          {quote?.deliveryPolicy?.freeDeliveryThreshold > 0 && <p className="delivery-policy-note">{quote.deliveryPolicy.policyText || `Free delivery on orders of ${formatPrice(quote.deliveryPolicy.freeDeliveryThreshold)} or more.`}</p>}
+          {quoteError && <p className="form-error" role="alert">{quoteError}</p>}
         <div className="summary-total"><b>Total</b><strong>{formatPrice(total)}</strong></div>
         {error && <p className="form-error" role="alert">{error}</p>}
-        <button className="button button-dark checkout-button" disabled={loading}>{loading ? 'Placing your order…' : paymentMethod === 'razorpay' ? 'Continue to secure payment' : 'Place your order'} <ArrowRight size={17} /></button>
+        <button className="button button-dark checkout-button" disabled={loading || quoteLoading || !quote}>{loading ? 'Placing your order…' : quoteLoading ? 'Calculating total…' : paymentMethod === 'razorpay' ? 'Continue to secure payment' : 'Place your order'} <ArrowRight size={17} /></button>
         <p className="secure-note">Your details are used only to fulfil your order.</p>
       </aside>
     </form>
@@ -931,6 +1015,7 @@ function Admin({ setProducts, section }) {
   const [adminAlerts, setAdminAlerts] = useState([])
   const [loyaltySummary, setLoyaltySummary] = useState(null)
   const [siteSettings, setSiteSettings] = useState(null)
+  const [deliveryForm, setDeliveryForm] = useState({ standardCharge: '0', freeDeliveryThreshold: '0', policyText: '' })
   const [stockMovements, setStockMovements] = useState([])
   const [lowStockProducts, setLowStockProducts] = useState([])
   const [coupons, setCoupons] = useState([])
@@ -939,6 +1024,7 @@ function Admin({ setProducts, section }) {
   const [reviews, setReviews] = useState([])
   const [sizeGuides, setSizeGuides] = useState([])
   const [qrCampaigns, setQrCampaigns] = useState([])
+  const [banners, setBanners] = useState([])
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [loadingData, setLoadingData] = useState(true)
@@ -951,17 +1037,19 @@ function Admin({ setProducts, section }) {
   const [couponForm, setCouponForm] = useState({ code: '', discountType: 'percentage', discountValue: '', minimumOrder: '', usageLimit: '' })
   const [sizeGuideForm, setSizeGuideForm] = useState({ category: '', measurements: '' })
   const [qrCampaignForm, setQrCampaignForm] = useState({ name: '', type: 'website', targetPath: '/' })
+  const [bannerForm, setBannerForm] = useState({ title: '', subtitle: '', image: '', buttonText: 'Shop now', targetPath: '/shop', sortOrder: '0', active: true })
+  const [editingBannerId, setEditingBannerId] = useState('')
   const [editingGuideId, setEditingGuideId] = useState('')
   const [adminPassword, setAdminPassword] = useState({ currentPassword: '', newPassword: '', confirmPassword: '' })
   const [qrPreview, setQrPreview] = useState(null)
   const [form, setForm] = useState({ name: '', category: "Women's Fashion", sku: '', price: '', originalPrice: '', costPrice: '', stock: '', lowStockThreshold: '5', stockByVariant: '', images: '', sizes: 'S, M, L, XL, XXL', colors: 'Sage, Ivory', badge: '', featured: false, isNewArrival: false, isBestSeller: false, active: true, description: '' })
   const load = async () => {
     try {
-      const [o, p, c, a, movements, lowStock, couponResponse, returns, subscribers, reviewResponse, guideResponse, qrResponse, notifications, loyalty, settings] = await Promise.all([
+      const [o, p, c, a, movements, lowStock, couponResponse, returns, subscribers, reviewResponse, guideResponse, qrResponse, notifications, loyalty, settings, bannerResponse, deliveryResponse] = await Promise.all([
         api.get('/admin/orders'), api.get('/admin/products'), api.get('/admin/customers'),
         api.get('/admin/analytics'), api.get('/admin/inventory/movements'), api.get('/admin/inventory/low-stock'), api.get('/admin/coupons'),
         api.get('/admin/returns'), api.get('/admin/newsletter'), api.get('/admin/reviews'), api.get('/admin/size-guides'), api.get('/admin/qr-campaigns'),
-        api.get('/admin/notifications'), api.get('/admin/loyalty'), api.get('/admin/settings'),
+        api.get('/admin/notifications'), api.get('/admin/loyalty'), api.get('/admin/settings'), api.get('/admin/banners'), api.get('/admin/delivery-policy'),
       ])
       setOrders(o.data.orders || [])
       setAdminProducts(p.data.products || [])
@@ -971,6 +1059,7 @@ function Admin({ setProducts, section }) {
       setAdminAlerts(notifications.data.alerts || [])
       setLoyaltySummary(loyalty.data)
       setSiteSettings(settings.data)
+      setDeliveryForm({ standardCharge: String(deliveryResponse.data.policy.standardCharge), freeDeliveryThreshold: String(deliveryResponse.data.policy.freeDeliveryThreshold), policyText: deliveryResponse.data.policy.policyText || '' })
       setStockMovements(movements.data.movements || [])
       setLowStockProducts(lowStock.data.products || [])
       setCoupons(couponResponse.data.coupons || [])
@@ -979,6 +1068,7 @@ function Admin({ setProducts, section }) {
       setReviews(reviewResponse.data.reviews || [])
       setSizeGuides(guideResponse.data.guides || [])
       setQrCampaigns(qrResponse.data.campaigns || [])
+      setBanners(bannerResponse.data.banners || [])
       setError('')
     } catch (e) {
       setError(e.response?.data?.message || 'Admin access required. Sign in with an administrator account.')
@@ -1052,6 +1142,30 @@ function Admin({ setProducts, section }) {
     setProcessingId(order._id); setError(''); setNotice('')
     try { await api.post(`/admin/orders/${order._id}/reject`, { reason }); await load(); setNotice(`Order ${order.orderNumber} rejected.`) }
     catch (e) { setError(e.response?.data?.message || 'Could not reject order.') }
+    finally { setProcessingId('') }
+  }
+  const refundOrder = async (order) => {
+    if (!window.confirm(`Request a full Razorpay refund and cancel order ${order.orderNumber}?`)) return
+    const reason = window.prompt('Enter the refund reason (3–500 characters):')
+    if (reason === null) return
+    if (reason.trim().length < 3) { setError('Please enter a refund reason of at least 3 characters.'); return }
+    setProcessingId(order._id); setError(''); setNotice('')
+    try {
+      const { data } = await api.post(`/admin/orders/${order._id}/refund`, { reason: reason.trim() })
+      await load()
+      setNotice(`${data.message}${data.inventoryWarning ? ` ${data.inventoryWarning}` : ''}`)
+    } catch (requestError) { setError(requestError.response?.data?.message || 'Could not confirm the Razorpay refund.') }
+    finally { setProcessingId('') }
+  }
+  const reconcileRefund = async (order) => {
+    const refundId = window.prompt('Enter the refund ID shown in Razorpay:', order.razorpayRefundId || '')
+    if (!refundId) return
+    setProcessingId(order._id); setError(''); setNotice('')
+    try {
+      const { data } = await api.post(`/admin/orders/${order._id}/refund/reconcile`, { refundId: refundId.trim() })
+      await load()
+      setNotice(`${data.message}${data.inventoryWarning ? ` ${data.inventoryWarning}` : ''}`)
+    } catch (requestError) { setError(requestError.response?.data?.message || 'Could not reconcile the Razorpay refund.') }
     finally { setProcessingId('') }
   }
   const contactCustomer = (order) => {
@@ -1209,6 +1323,19 @@ function Admin({ setProducts, section }) {
       setError(requestError.response?.data?.message || 'Could not update the administrator password.')
     }
   }
+  const saveDeliveryPolicy = async (event) => {
+    event.preventDefault()
+    setError(''); setNotice('')
+    try {
+      const { data } = await api.patch('/admin/delivery-policy', {
+        standardCharge: Number(deliveryForm.standardCharge),
+        freeDeliveryThreshold: Number(deliveryForm.freeDeliveryThreshold),
+        policyText: deliveryForm.policyText,
+      })
+      setDeliveryForm({ standardCharge: String(data.policy.standardCharge), freeDeliveryThreshold: String(data.policy.freeDeliveryThreshold), policyText: data.policy.policyText || '' })
+      setNotice('Delivery policy saved.')
+    } catch (requestError) { setError(requestError.response?.data?.message || 'Could not save delivery settings.') }
+  }
   const edit = (product) => { setEditingId(product._id); setForm({ name: product.name, category: product.category, sku: product.sku || `LEGACY-${product._id.slice(-8).toUpperCase()}`, price: product.price, originalPrice: product.originalPrice, costPrice: product.costPrice || 0, stock: product.stock, lowStockThreshold: product.lowStockThreshold ?? 5, stockByVariant: (product.stockByVariant || []).map((variant) => `${variant.size}:${variant.color}:${variant.stock}`).join('\n'), images: (product.images || []).join(', '), sizes: (product.sizes || []).join(', '), colors: (product.colors || []).join(', '), badge: product.badge || '', featured: Boolean(product.featured), isNewArrival: Boolean(product.isNewArrival), isBestSeller: Boolean(product.isBestSeller), active: product.active !== false, description: product.description }) }
   const uploadImages = async (files) => {
     if (!files.length) return
@@ -1225,6 +1352,44 @@ function Admin({ setProducts, section }) {
     } catch (e) { setError(e.response?.data?.message || 'Image upload failed. Check Cloudinary configuration and try again.') }
     finally { setUploading(false) }
   }
+  const uploadBannerImage = async (file) => {
+    if (!file) return
+    setUploading(true); setError('')
+    try {
+      const { data: signed } = await api.post('/admin/cloudinary-signature', { folder: 'unique-collection/banners' })
+      const body = new FormData()
+      body.append('file', file); body.append('api_key', signed.apiKey); body.append('timestamp', String(signed.timestamp)); body.append('folder', signed.folder); body.append('signature', signed.signature)
+      const { data } = await axios.post(`https://api.cloudinary.com/v1_1/${signed.cloudName}/image/upload`, body)
+      setBannerForm((value) => ({ ...value, image: data.secure_url }))
+    } catch (requestError) { setError(requestError.response?.data?.message || 'Banner image upload failed. Check Cloudinary configuration and try again.') }
+    finally { setUploading(false) }
+  }
+  const saveBanner = async (event) => {
+    event.preventDefault()
+    setError(''); setNotice('')
+    const body = { ...bannerForm, sortOrder: Number(bannerForm.sortOrder) }
+    try {
+      if (editingBannerId) await api.patch(`/admin/banners/${editingBannerId}`, body)
+      else await api.post('/admin/banners', body)
+      setBannerForm({ title: '', subtitle: '', image: '', buttonText: 'Shop now', targetPath: '/shop', sortOrder: '0', active: true })
+      setEditingBannerId('')
+      await load()
+      setNotice('Website banner saved.')
+    } catch (requestError) { setError(requestError.response?.data?.message || 'Could not save the website banner.') }
+  }
+  const editBanner = (banner) => {
+    setEditingBannerId(banner._id)
+    setBannerForm({ title: banner.title, subtitle: banner.subtitle || '', image: banner.image, buttonText: banner.buttonText || '', targetPath: banner.targetPath, sortOrder: String(banner.sortOrder || 0), active: banner.active !== false })
+  }
+  const toggleBanner = async (banner) => {
+    try { await api.patch(`/admin/banners/${banner._id}`, { active: !banner.active }); await load(); setNotice(`Banner ${banner.active ? 'hidden' : 'published'}.`) }
+    catch (requestError) { setError(requestError.response?.data?.message || 'Could not update the banner.') }
+  }
+  const deleteBanner = async (banner) => {
+    if (!window.confirm(`Delete the "${banner.title}" banner?`)) return
+    try { await api.delete(`/admin/banners/${banner._id}`); await load(); setNotice('Banner deleted.') }
+    catch (requestError) { setError(requestError.response?.data?.message || 'Could not delete the banner.') }
+  }
   const bestSelling = analytics?.bestSelling || orders.flatMap((order) => order.items || []).reduce((summary, item) => { const found = summary.find((entry) => entry.name === item.name); if (found) found.units += item.quantity; else summary.push({ name: item.name, units: item.quantity }); return summary }, []).sort((a, b) => b.units - a.units).slice(0, 5)
   const visibleOrders = orderFilter === 'all' ? orders : orders.filter((order) => order.status === orderFilter)
   const filteredProducts = adminProducts.filter((product) => `${product.name} ${product.sku || ''} ${product.category}`.toLowerCase().includes(productQuery.trim().toLowerCase()))
@@ -1238,6 +1403,8 @@ function Admin({ setProducts, section }) {
   return <div className="admin-layout">
     <aside className="admin-sidebar">
       <Link to="/admin/dashboard" className="admin-sidebar-brand"><span className="admin-brand-mark">UC</span><span>UNIQUE<small>COLLECTION · ADMIN</small></span></Link>
+      <label className="admin-mobile-nav-label" htmlFor="admin-mobile-nav">Go to</label>
+      <select id="admin-mobile-nav" className="admin-mobile-nav" aria-label="Admin section" value={currentAdminSection.path} onChange={(event) => navigate(event.target.value)}>{adminSections.map((item) => <option key={item.id} value={item.path}>{item.label}</option>)}</select>
       <div className="admin-sidebar-label">STORE MANAGEMENT</div>
       <nav className="admin-sidebar-nav" aria-label="Admin sections">{adminSections.map((item) => {
         const Icon = item.icon
@@ -1256,6 +1423,10 @@ function Admin({ setProducts, section }) {
       <div><span>Total customers</span><b>{analytics?.metrics?.totalCustomers ?? customers.length}</b></div><div><span>Active products</span><b>{adminProducts.filter((product) => product.active !== false).length}</b></div>
       <div><span>Low stock</span><b>{analytics?.metrics?.lowStockProducts ?? 0}</b></div><div><span>Today's revenue</span><b>{formatPrice(analytics?.metrics?.todayRevenue || 0)}</b></div>
     </div>
+    <section className="admin-panel" hidden={section !== 'dashboard'}>
+      <div className="admin-panel-heading"><div><h2>Needs your attention</h2><p>Pending orders, low stock and return requests.</p></div><Link to="/admin/notifications">View all alerts <ChevronRight size={15}/></Link></div>
+      {adminAlerts.length ? <div className="admin-alert-list">{adminAlerts.slice(0, 5).map((alert) => <article key={alert.id} className={`admin-alert-card alert-${alert.priority}`}><span className="admin-alert-icon">{alert.type === 'order' ? <ClipboardList size={18}/> : alert.type === 'inventory' ? <Boxes size={18}/> : <RotateCcw size={18}/>}</span><div><b>{alert.title}</b><small>{alert.detail}</small></div><Link to={alert.href}>Review <ArrowRight size={14}/></Link></article>)}</div> : <p className="empty-note">No pending orders, stock alerts or return requests.</p>}
+    </section>
     <section className="admin-panel admin-analytics" hidden={section !== 'dashboard' && section !== 'analytics'}>
       <h2>{section === 'dashboard' ? 'Sales at a glance' : 'Sales performance'}</h2>
       <div className="admin-analytics-summary"><span>Total revenue<b>{formatPrice(analytics?.metrics?.totalRevenue || 0)}</b></span><span>7-day revenue<b>{formatPrice(analytics?.metrics?.weeklyRevenue || 0)}</b></span><span>This month<b>{formatPrice(analytics?.metrics?.monthlyRevenue || 0)}</b></span><span>Estimated gross product profit<b>{formatPrice(analytics?.metrics?.estimatedGrossProfit || 0)}</b></span></div>
@@ -1296,20 +1467,21 @@ function Admin({ setProducts, section }) {
         <h2>Orders ({orders.length})</h2>
         <div className="order-filter-list" aria-label="Filter orders by status">{orderFilters.map((status) => <button key={status} className={orderFilter === status ? 'order-filter-active' : ''} onClick={() => setOrderFilter(status)}>{status === 'all' ? 'All Orders' : orderStatusLabel(status)}</button>)}</div>
         {visibleOrders.length ? <div className="admin-orders-list">{visibleOrders.map((order) => {
-          const canProgress = nextStatuses[order.status] || []
+          const canProgress = (nextStatuses[order.status] || []).filter((status) => !(status === 'cancelled' && order.paymentStatus === 'paid'))
           return <details key={order._id} className="admin-order-details">
             <summary><span><b>{order.orderNumber}</b><small>{order.customer?.name} · {formatPrice(order.total)} · {new Date(order.createdAt).toLocaleDateString('en-IN')}</small></span><span className={`order-status status-${order.status}`}>{orderStatusLabel(order.status)}</span></summary>
             <div className="admin-order-info">
               <p><b>Customer:</b> {order.customer?.name} · Mobile {order.customer?.mobile} · WhatsApp {order.customer?.whatsapp}</p>
               <p><b>Delivery:</b> {order.customer?.address}, {order.customer?.city}, {order.customer?.state} {order.customer?.pincode}</p>
-              <p><b>Payment:</b> {order.paymentMethod?.toUpperCase()} · {order.paymentStatus?.toUpperCase()}</p>
+              <p><b>Payment:</b> {order.paymentMethod?.toUpperCase()} · {order.paymentStatus?.toUpperCase()}{order.razorpayRefundStatus ? ` · Refund ${order.razorpayRefundStatus.toUpperCase()}${order.razorpayRefundId ? ` (${order.razorpayRefundId})` : ''}` : ''}</p>
+              {order.duplicatePaymentId && <p className="form-error"><b>Duplicate captured payment:</b> {order.duplicatePaymentId}. Reconcile and refund this extra payment in Razorpay before closing the support issue.</p>}
               <div className="admin-order-items">{order.items?.map((item, index) => <div className="admin-order-item" key={`${item.name}-${index}`}><img src={item.image} alt={item.name} /><span><b>{item.name}</b><small>Size {item.size} · Colour {item.color} · Qty {item.quantity}</small><small>{formatPrice(item.price)} each</small></span><b>{formatPrice(item.price * item.quantity)}</b></div>)}</div>
               <div className="admin-order-totals"><span>Subtotal <b>{formatPrice(order.subtotal)}</b></span><span>Delivery charges <b>{formatPrice(order.deliveryCharges || 0)}</b></span><span>Final total <b>{formatPrice(order.total)}</b></span></div>
               <button className="invoice-download-button" onClick={() => downloadInvoice(order)}><Download size={15}/>Download invoice PDF</button>
               {order.statusHistory?.length > 0 && <div className="order-status-history"><b>Order timeline</b>{order.statusHistory.map((entry, index) => <p key={`${entry.status}-${index}`}><span>{orderStatusLabel(entry.status)}</span><small>{entry.note} · {new Date(entry.changedAt).toLocaleString('en-IN')}</small></p>)}</div>}
               {order.rejectionReason && <p className="form-error"><b>Rejection reason:</b> {order.rejectionReason}</p>}
-              {order.status === 'pending' && <div className="admin-order-actions"><button disabled={processingId === order._id} className="button button-dark" onClick={() => approveOrder(order)}>{processingId === order._id ? 'Processing…' : 'Approve order'}</button><button disabled={processingId === order._id} className="button button-outline reject-order-button" onClick={() => rejectOrder(order)}>Reject order</button><button className="button button-outline" onClick={() => contactCustomer(order)}>Contact customer <ArrowUpRight size={15} /></button></div>}
-              {order.status !== 'pending' && <div className="admin-order-actions"><button className="button button-outline" onClick={() => contactCustomer(order)}>Contact customer <ArrowUpRight size={15} /></button>{order.status === 'confirmed' && <button className="button button-dark" onClick={() => whatsappTo(order.customer?.whatsapp || order.customer?.mobile, confirmationMessage(order))}>Send confirmation on WhatsApp <ArrowUpRight size={15} /></button>}{order.status === 'delivered' && <button disabled={processingId === order._id} className="button button-outline" onClick={() => retryOrderRewards(order)}>{processingId === order._id ? 'Processing…' : 'Reconcile loyalty rewards'}</button>}{canProgress.length > 0 && <label className="admin-status-update">Update status<select value={order.status} disabled={processingId === order._id} onChange={(event) => updateOrder(order._id, event.target.value)}><option value={order.status}>{orderStatusLabel(order.status)}</option>{canProgress.map((status) => <option key={status} value={status}>{orderStatusLabel(status)}</option>)}</select></label>}</div>}
+              {order.status === 'pending' && <div className="admin-order-actions"><button disabled={processingId === order._id || order.inventoryReservationInProgress} className="button button-dark" onClick={() => approveOrder(order)}>{processingId === order._id ? 'Processing…' : 'Approve order'}</button>{order.paymentStatus !== 'paid' && <button disabled={processingId === order._id} className="button button-outline reject-order-button" onClick={() => rejectOrder(order)}>Reject order</button>}<button className="button button-outline" onClick={() => contactCustomer(order)}>Contact customer <ArrowUpRight size={15} /></button>{order.paymentMethod === 'razorpay' && order.paymentStatus === 'paid' && (order.razorpayRefundStatus === 'pending' ? <button disabled={processingId === order._id} className="button button-outline" onClick={() => reconcileRefund(order)}>Reconcile refund</button> : <button disabled={processingId === order._id || order.razorpayRefundStatus === 'processed'} className="button button-outline" onClick={() => refundOrder(order)}>{processingId === order._id ? 'Processing refund…' : 'Refund & cancel'}</button>)}</div>}
+              {order.status !== 'pending' && <div className="admin-order-actions"><button className="button button-outline" onClick={() => contactCustomer(order)}>Contact customer <ArrowUpRight size={15} /></button>{order.status === 'confirmed' && <button className="button button-dark" onClick={() => whatsappTo(order.customer?.whatsapp || order.customer?.mobile, confirmationMessage(order))}>Send confirmation on WhatsApp <ArrowUpRight size={15} /></button>}{order.status === 'delivered' && <button disabled={processingId === order._id} className="button button-outline" onClick={() => retryOrderRewards(order)}>{processingId === order._id ? 'Processing…' : 'Reconcile loyalty rewards'}</button>}{order.paymentMethod === 'razorpay' && order.paymentStatus === 'paid' && order.status !== 'delivered' && (order.razorpayRefundStatus === 'pending' ? <button disabled={processingId === order._id} className="button button-outline" onClick={() => reconcileRefund(order)}>Reconcile refund</button> : <button disabled={processingId === order._id || order.razorpayRefundStatus === 'processed'} className="button button-outline" onClick={() => refundOrder(order)}>{processingId === order._id ? 'Processing refund…' : 'Refund & cancel'}</button>)}{canProgress.length > 0 && <label className="admin-status-update">Update status<select value={order.status} disabled={processingId === order._id} onChange={(event) => updateOrder(order._id, event.target.value)}><option value={order.status}>{orderStatusLabel(order.status)}</option>{canProgress.map((status) => <option key={status} value={status}>{orderStatusLabel(status)}</option>)}</select></label>}</div>}
               {order.status === 'confirmed' && <small className="whatsapp-delivery-note">WhatsApp opens with a pre-filled message. The customer must press Send; delivery is not confirmed by this site.</small>}
             </div>
           </details>
@@ -1389,6 +1561,22 @@ function Admin({ setProducts, section }) {
         <div className="admin-resource-list">{newsletterSubscribers.slice(0, 100).map((subscriber) => <div key={subscriber._id}><span>{subscriber.email}</span><small>{new Date(subscriber.createdAt).toLocaleDateString('en-IN')}</small></div>)}</div>
       </section>
     </div>
+    <section className="admin-panel admin-page-panel" hidden={section !== 'banners'}>
+      <div className="admin-panel-heading"><div><h2>{editingBannerId ? 'Edit website banner' : 'Create a website banner'}</h2><p>The first active banner by display order appears on the storefront home page.</p></div></div>
+      <form className="admin-coupon-form admin-banner-form" onSubmit={saveBanner}>
+        <label>Headline<input required minLength="2" maxLength="120" value={bannerForm.title} onChange={(event) => setBannerForm({ ...bannerForm, title: event.target.value })}/></label>
+        <label>Button label<input maxLength="40" value={bannerForm.buttonText} onChange={(event) => setBannerForm({ ...bannerForm, buttonText: event.target.value })}/></label>
+        <label className="wide">Supporting text<textarea maxLength="240" value={bannerForm.subtitle} onChange={(event) => setBannerForm({ ...bannerForm, subtitle: event.target.value })}/></label>
+        <label>Storefront destination<input required maxLength="300" value={bannerForm.targetPath} onChange={(event) => setBannerForm({ ...bannerForm, targetPath: event.target.value })} placeholder="/shop"/></label>
+        <label>Display order<input type="number" min="0" step="1" value={bannerForm.sortOrder} onChange={(event) => setBannerForm({ ...bannerForm, sortOrder: event.target.value })}/></label>
+        <label className="wide">Banner image URL<input required type="url" value={bannerForm.image} onChange={(event) => setBannerForm({ ...bannerForm, image: event.target.value })}/></label>
+        <label className="wide">Upload image from phone<input type="file" accept="image/*" disabled={uploading} onChange={(event) => uploadBannerImage(event.target.files?.[0])}/><small>{uploading ? 'Uploading image…' : 'Choose an image from your gallery or camera. Requires Cloudinary configuration.'}</small></label>
+        <label className="admin-featured-toggle"><input type="checkbox" checked={bannerForm.active} onChange={(event) => setBannerForm({ ...bannerForm, active: event.target.checked })}/>Publish banner</label>
+        <button className="button button-dark" disabled={uploading}>{editingBannerId ? 'Save banner' : 'Create banner'}</button>
+        {editingBannerId && <button type="button" className="button button-outline" onClick={() => { setEditingBannerId(''); setBannerForm({ title: '', subtitle: '', image: '', buttonText: 'Shop now', targetPath: '/shop', sortOrder: '0', active: true }) }}>Cancel edit</button>}
+      </form>
+      {banners.length ? <div className="admin-resource-list">{banners.map((banner) => <article className="admin-banner-card" key={banner._id}><img src={banner.image} alt=""/><div><b>{banner.title}</b><small>{banner.subtitle || 'No supporting text'} · {banner.targetPath} · Order {banner.sortOrder}</small><span className={banner.active ? 'resource-active' : 'resource-inactive'}>{banner.active ? 'Published' : 'Hidden'}</span></div><div className="admin-resource-actions"><button onClick={() => editBanner(banner)}>Edit</button><button onClick={() => toggleBanner(banner)}>{banner.active ? 'Hide' : 'Publish'}</button><button onClick={() => deleteBanner(banner)}>Delete</button></div></article>)}</div> : <p className="empty-note">No banners created yet. The storefront will continue to show its default hero.</p>}
+    </section>
     <section className="admin-panel admin-page-panel" hidden={section !== 'categories'}>
       <div className="admin-panel-heading"><h2>Product categories</h2><Link to="/admin/products">Manage products <ChevronRight size={15}/></Link></div>
       <p>Categories are derived from the catalogue. Choose a category to create a product in that collection.</p>
@@ -1420,12 +1608,20 @@ function Admin({ setProducts, section }) {
       {loyaltySummary?.customers?.length ? <div className="admin-resource-list">{loyaltySummary.customers.map((entry) => <div key={entry._id}><span><b>{entry.customer?.name || 'Customer'}</b><small>{entry.customer?.email || 'Account'} · {entry.transactions} ledger entries</small></span><b>{entry.points} points</b></div>)}</div> : <p className="empty-note">No loyalty ledger entries yet.</p>}
     </section>
     <section className="admin-panel admin-page-panel" hidden={section !== 'settings'}>
-      <div className="admin-panel-heading"><div><h2>Website settings</h2><p>Read-only operational configuration; secret values remain on the server.</p></div></div>
+      <div className="admin-panel-heading"><div><h2>Website settings</h2><p>Secret integrations remain server-managed. Delivery pricing is editable here.</p></div></div>
       {siteSettings && <>
         <div className="admin-settings-grid"><article><small>Store name</small><b>{siteSettings.store.name}</b></article><article><small>Public storefront URL</small><b>{siteSettings.store.publicUrl || 'Not configured'}</b><span className={siteSettings.store.publicUrlConfigured ? 'resource-active' : 'resource-inactive'}>{siteSettings.store.publicUrlConfigured ? 'Live HTTPS domain verified' : 'Set a production HTTPS domain for QR codes'}</span></article><article><small>Returns window</small><b>{siteSettings.policies.returnWindowDays} days</b></article><article><small>Loyalty points per rupee</small><b>{siteSettings.policies.loyaltyPointsPerRupee}</b></article><article><small>Referral reward points</small><b>{siteSettings.policies.referralRewardPoints}</b></article></div>
         <h3 className="admin-subhead">Integration readiness</h3><div className="admin-resource-list">{[['Cloudinary image uploads', siteSettings.integrations.cloudinaryConfigured], ['Online payment verification', siteSettings.integrations.onlinePaymentsConfigured], ['Password reset email', siteSettings.integrations.passwordResetEmailConfigured]].map(([label, enabled]) => <div key={label}><span>{label}</span><b className={enabled ? 'resource-active' : 'resource-inactive'}>{enabled ? 'Configured' : 'Not configured'}</b></div>)}</div>
         <p className="admin-data-note">{siteSettings.management}</p>
       </>}
+      <form className="admin-profile-form delivery-policy-form" onSubmit={saveDeliveryPolicy}>
+        <h3>Delivery charges & policies</h3>
+        <label>Standard delivery charge (₹)<input type="number" min="0" max="10000000" step="0.01" required value={deliveryForm.standardCharge} onChange={(event) => setDeliveryForm({ ...deliveryForm, standardCharge: event.target.value })}/></label>
+        <label>Free delivery threshold (₹)<input type="number" min="0" max="10000000" step="0.01" required value={deliveryForm.freeDeliveryThreshold} onChange={(event) => setDeliveryForm({ ...deliveryForm, freeDeliveryThreshold: event.target.value })}/></label>
+        <small>Set the threshold to 0 to disable free delivery.</small>
+        <label>Customer-facing delivery policy<textarea maxLength="500" rows="3" value={deliveryForm.policyText} onChange={(event) => setDeliveryForm({ ...deliveryForm, policyText: event.target.value })}/></label>
+        <button className="button button-dark">Save delivery policy</button>
+      </form>
     </section>
     <section className="admin-panel admin-page-panel" hidden={section !== 'profile'}>
       <div className="admin-panel-heading"><div><h2>Administrator profile</h2><p>Account identity and password security.</p></div></div>

@@ -17,37 +17,76 @@ server/   Express API, MongoDB models, authentication and order/payment routes
 4. To bootstrap the first administrator, set `ADMIN_NAME`, `ADMIN_EMAIL`, and a strong `ADMIN_PASSWORD` (12+ characters) in `server/.env`, run `npm run admin:create -w server`, then remove the password from the environment file.
 5. Open the Vite URL shown in the terminal (normally `http://localhost:5173`).
 
-The storefront can be browsed with no account. Orders require a reachable API and configured database. The sample catalog is seeded automatically when the database has no products.
+The storefront can be browsed with no account. Orders require a reachable API and configured database. Development mode can seed a demonstration catalog into an empty database. Never point a development server at production data. Production startup does not seed products or delete products; it deactivates explicitly sample-marked items and a narrowly matched legacy starter set. Review the production database and take a backup before the first production startup. Add the shop's real products through the admin panel.
 
 Website checkout orders require a customer account. Cart orders placed through WhatsApp collect delivery details and are saved through `POST /api/orders/whatsapp` before WhatsApp opens; signed-in customers can see them in My Orders, and guest customers can use the order tracking link shown after placement. WhatsApp opens a pre-filled message but does not send it automatically.
 
 Administrators can review orders in the Admin dashboard. Pending orders can be approved (with stock verification and reservation) or rejected with a reason; approval timestamps and status changes are stored on the order. Rejected orders release any previously reserved stock. Admins can progress confirmed orders through processing, shipped, out for delivery, and delivered. Sending a WhatsApp confirmation opens a pre-filled message for the administrator to send manually.
 
-Delivery charges are stored separately and currently default to ₹0; update the server calculation to match the shop's delivery policy before charging customers.
+Delivery charges and the free-delivery threshold can be configured under Admin → Website settings. The checkout obtains its subtotal, discount, delivery charge, and total from the API; the cart only displays an estimate. Until configured, delivery charges default to ₹0, so set the actual shop policy before accepting orders.
 
 ## Order, inventory, and business tools
 
 - Checkout prices, coupon discounts, and totals are calculated by the API. Coupons can be administered from the dashboard and are claimed atomically; cancelled or rejected orders release their claim.
+- Checkout and WhatsApp order submissions reuse a browser-session idempotency key on retry, preventing duplicate orders. Razorpay sessions are reused, captured payments are fetched and verified server-side, repeated verification is safe, and the admin can request a full Razorpay refund for an eligible non-delivered order. A refund reported as pending remains pending; an uncertain gateway response locks the refund for reconciliation against its Razorpay refund ID rather than claiming success.
+- Administrators can create, edit, publish, reorder, and delete homepage banners. The first active banner by display order is shown on the storefront; banner artwork can be uploaded through the configured Cloudinary integration, and destinations must be internal storefront paths.
+- The admin workspace adapts to phone-sized screens with a section picker, touch-sized controls, mobile product cards, and compact sales charts. Dashboard refresh reloads current orders and operational alerts.
 - Products can use legacy aggregate stock or explicit size/colour stock variants. In the product editor, enter variant rows as `size:colour:quantity`, one per line. The aggregate stock is recalculated from those rows. Inventory adjustments require a reason and are recorded in stock movement history.
 - The dashboard provides revenue, order, category, best-selling, and low-stock summaries. Revenue counts captured online payments and delivered COD orders, excluding cancelled and rejected orders.
-- Customers can view order timelines and notifications, download PDF invoices, cancel eligible orders, and request a return or exchange for delivered items within the configured return window. Return/refund processing is an administrative workflow; an administrator must enter a transaction reference before recording a completed refund.
+- Customers can view order timelines and notifications, download PDF invoices, cancel eligible unpaid orders, and request a return or exchange for delivered items within the configured return window. Delivered-order returns still require the administrator to process the refund through the payment provider and record its transaction reference; the return screen does not initiate a gateway refund.
 - Newsletter signup produces an unsubscribe link, and administrators can view active subscribers. Obtain consent before sending marketing messages and include an unsubscribe link.
 - Product pages show category recommendations and recently viewed items, published size guides, and approved reviews. Reviews are limited to delivered purchases and require administrator moderation. Product search covers names, categories, and descriptions.
 - The app includes an installable PWA shell and a service worker that can serve the storefront shell offline; product, account, and order data still require the API connection. Set `PUBLIC_SITE_URL` to the public frontend origin for QR campaigns and unsubscribe links.
 - Admins can create QR campaigns for internal product, category, website, or offer paths, download PNGs, and print a PDF. Campaign redirects reject external destinations and count a visitor at most once per campaign per UTC day using a keyed, non-reversible visitor hash.
 
-Server configuration:
+## Environment configuration
 
-- `RETURN_WINDOW_DAYS` controls how long customers can request returns or exchanges after delivery (default `7`, maximum `365`).
-- `PUBLIC_SITE_URL` sets the public frontend origin used to build newsletter unsubscribe links. It defaults to the first `CLIENT_ORIGIN`.
-- `LOYALTY_POINTS_PER_RUPEE` awards that many points per rupee on a delivered order; `REFERRAL_REWARD_POINTS` awards that many points to both the referrer and new customer after the new customer's first order is delivered. Both must be non-negative whole numbers and default to disabled (`0`).
+Required server variables:
 
-Customers receive a referral code at signup (existing accounts receive one when opening their rewards page). Signup links use `/signup?ref=CODE`. Points and referral history are calculated from an idempotent transaction ledger; admins can safely retry reward reconciliation from delivered orders. Referral ownership is based on the entered code and mobile-number comparison, not verified phone identity. Points accrue only; redemption is not currently enabled.
+- `MONGODB_URI`: production MongoDB connection string. Use a dedicated database user with only the required database permissions.
+- `JWT_SECRET`: unique, random secret of at least 32 characters in production.
+- `NODE_ENV=production`, `PORT`, and `CLIENT_ORIGIN`: API runtime and exact HTTPS storefront origins (comma-separated only when needed).
 
-## Production setup
+Optional server variables:
 
-Set the client `VITE_API_URL` to the deployed API origin before building (`npm run build`). Deploy the API and frontend over HTTPS. Configure the production MongoDB URI, frontend origin, a random JWT secret, and Razorpay/Cloudinary credentials on the server only. Never put secret keys in `VITE_*` variables.
+- `PUBLIC_SITE_URL`: canonical HTTPS storefront origin used for QR campaigns and unsubscribe links.
+- `TRUST_PROXY`: integer proxy-hop count (1–5); set only to the topology actually in front of Express, otherwise leave unset.
+- `DELIVERY_STANDARD_CHARGE`, `FREE_DELIVERY_THRESHOLD`, `DELIVERY_POLICY_TEXT`: fallback delivery settings. Values default to zero/empty; set real policy values in Admin → Website settings before launch.
+- `RAZORPAY_KEY_ID` and `RAZORPAY_KEY_SECRET`: set both for online payments and refunds. The secret belongs only on the API server.
+- `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, and `CLOUDINARY_API_SECRET`: set all three for product-image uploads. The secret belongs only on the API server.
+- `SMTP_HOST`, `SMTP_USER`, `SMTP_PASSWORD`, and `SMTP_FROM`: configure all four to enable password-reset email. `SMTP_PORT` is optional and defaults to `587`. Order-confirmation emails are not currently implemented.
+- `RETURN_WINDOW_DAYS` (default `7`, maximum `365`), `LOYALTY_POINTS_PER_RUPEE` and `REFERRAL_REWARD_POINTS` (both disabled at `0` unless configured).
+- `ADMIN_NAME`, `ADMIN_EMAIL`, and `ADMIN_PASSWORD`: temporary bootstrap variables for the one-time administrator creation command; remove the password after use.
 
-For Razorpay, set `RAZORPAY_KEY_ID` and `RAZORPAY_KEY_SECRET`; the server creates orders, verifies signatures, and checks the captured payment with Razorpay before marking an order paid. All payment methods remain pending admin approval after placement/payment. COD orders do not require payment verification. Admin access requires an account with the `admin` role; public admin registration is intentionally disabled.
+Client variables are public build-time values only: `VITE_API_URL`, `VITE_SHOP_WHATSAPP_NUMBER`, `VITE_SHOP_PHONE_NUMBER`, `VITE_SHOP_ADDRESS`, and `VITE_SHOP_INSTAGRAM_URL`. Never put credentials or private keys in any `VITE_*` variable.
 
-Replace the placeholder shop number and address in both environment files before launch. Set SMTP values to enable password reset emails and Cloudinary values to enable direct product image uploads. The sample catalog uses public Unsplash image URLs and illustrative pricing; replace them with your actual catalog, prices, and licensed product photography before commercial use.
+## Production deployment
+
+1. Provision MongoDB Atlas or a managed MongoDB service. Create a dedicated database and least-privilege application user, restrict network access to the API host, enable automated backups, and test a restore before launch.
+2. Configure server environment variables on the API host; use `NODE_ENV=production`, a strong unique `JWT_SECRET`, the production `MONGODB_URI`, exact `CLIENT_ORIGIN`, and `PUBLIC_SITE_URL`. Set `TRUST_PROXY` only when deployed behind a known reverse proxy/load balancer.
+3. Create the first administrator with `ADMIN_NAME`, `ADMIN_EMAIL`, and a one-time `ADMIN_PASSWORD`, then run `npm run admin:create -w server`. Remove the password from the host environment after the command succeeds. Do not expose administrator credentials or enable public admin registration.
+4. Configure the client build variables, especially `VITE_API_URL` and the public shop contact details. Build with `npm ci` followed by `npm run build`; publish `client/dist` to static hosting with SPA route fallback enabled. Run the API with `npm ci` and `npm start` from the repository root (or `npm run start -w server`).
+5. Configure HTTPS for both the storefront and API at the hosting/reverse-proxy layer. Set CORS to the exact storefront origin, ensure the API is reachable at `VITE_API_URL`, and confirm forwarded-proxy settings before enabling rate limiting in production.
+6. Before opening the shop, inspect the catalog, replace/deactivate all demonstration content, add real products and stock, set delivery policy, and place a test COD order. Do not use the development database for production.
+
+For Razorpay, configure test credentials and complete a test-mode payment first, then switch to live credentials only after the provider account is production-approved. The API creates/reuses payment orders, verifies the signature, fetches the payment, and marks it paid only when Razorpay reports a captured payment matching the expected amount and currency. All orders still require admin approval. COD is not treated as paid until the order is delivered. Refund requests are sent through Razorpay; pending or ambiguous results must be reconciled in the Razorpay dashboard before another refund attempt. Webhooks/reconciliation jobs are not configured.
+
+Cloudinary uploads require a configured account; test upload, image delivery, and deletion/retention policies before launch. SMTP currently supports password-reset mail only; configure a verified sender and test delivery/spam handling. Customer order emails and automated payment reconciliation are remaining features. Keep the hosting platform's encrypted environment-variable store and never commit `.env` files.
+
+The application currently has no automated end-to-end test suite. Before launch, test registration/login, password reset with SMTP, search/cart, COD and WhatsApp orders, coupons, inventory reservation/release, admin product/order/customer operations, Razorpay test payment/refund, returns, invoices, and responsive storefront/admin flows on real iOS and Android browsers. Build and syntax checks alone do not verify external services or real database behavior.
+
+### MongoDB backup and recovery
+
+Prefer the provider's automated snapshots and point-in-time recovery for production. For an additional encrypted archive, use MongoDB Database Tools from a trusted host where `MONGODB_URI` is supplied through a protected environment variable:
+
+```powershell
+mongodump --uri="$env:MONGODB_URI" --archive="unique-collection.archive.gz" --gzip
+```
+
+Test recovery regularly by restoring to a separate, empty staging database first:
+
+```powershell
+mongorestore --uri="$env:STAGING_MONGODB_URI" --archive="unique-collection.archive.gz" --gzip
+```
+
+Do not use destructive restore options such as `--drop` against production. Protect, encrypt, rotate, and retention-limit backup archives; verify that restored product, order, and customer records are readable before relying on the backup.

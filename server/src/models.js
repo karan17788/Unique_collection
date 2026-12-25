@@ -98,11 +98,20 @@ const orderSchema = new mongoose.Schema({
   deliveryCharges: { type: Number, default: 0, min: 0 },
   total: { type: Number, required: true, min: 0 },
   paymentMethod: { type: String, enum: ['cod', 'upi', 'razorpay', 'whatsapp'], required: true },
-  paymentStatus: { type: String, enum: ['pending', 'paid', 'failed'], default: 'pending' },
+  paymentStatus: { type: String, enum: ['pending', 'paid', 'failed', 'refunded'], default: 'pending' },
+  idempotencyKey: { type: String, trim: true, maxlength: 100, unique: true, sparse: true },
   inventoryReserved: { type: Boolean, default: false },
+  inventoryReservationInProgress: { type: Boolean, default: false },
   inventoryIssue: { type: String, default: '' },
   razorpayOrderId: { type: String, default: '' },
+  razorpayOrderCreatingAt: { type: Date, default: null },
   razorpayPaymentId: { type: String, default: '' },
+  razorpayRefundId: { type: String, default: '' },
+  razorpayRefundStatus: { type: String, enum: ['', 'pending', 'processed', 'failed'], default: '' },
+  razorpayRefundReason: { type: String, default: '', maxlength: 500 },
+  duplicatePaymentId: { type: String, default: '' },
+  duplicatePaymentRefundId: { type: String, default: '' },
+  duplicatePaymentRefundStatus: { type: String, enum: ['', 'pending', 'processed', 'failed'], default: '' },
   status: { type: String, enum: ['pending', 'confirmed', 'processing', 'shipped', 'out_for_delivery', 'delivered', 'cancelled', 'rejected'], default: 'pending' },
   confirmedAt: { type: Date, default: null },
   deliveredAt: { type: Date, default: null },
@@ -197,6 +206,24 @@ const offerSchema = new mongoose.Schema({
   active: { type: Boolean, default: true },
 }, { timestamps: true })
 
+const bannerSchema = new mongoose.Schema({
+  title: { type: String, required: true, trim: true, maxlength: 120 },
+  subtitle: { type: String, trim: true, default: '', maxlength: 240 },
+  image: { type: String, required: true, trim: true, maxlength: 2048 },
+  buttonText: { type: String, trim: true, default: '', maxlength: 40 },
+  targetPath: { type: String, required: true, trim: true, maxlength: 300 },
+  sortOrder: { type: Number, default: 0, min: 0 },
+  active: { type: Boolean, default: true },
+}, { timestamps: true })
+
+const deliveryPolicySchema = new mongoose.Schema({
+  key: { type: String, required: true, unique: true, default: 'default' },
+  standardCharge: { type: Number, required: true, min: 0, default: 0 },
+  freeDeliveryThreshold: { type: Number, required: true, min: 0, default: 0 },
+  policyText: { type: String, trim: true, default: '', maxlength: 500 },
+  changedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+}, { timestamps: true })
+
 const sizeGuideSchema = new mongoose.Schema({
   category: { type: String, required: true, unique: true, trim: true },
   measurements: [{ size: String, chestCm: Number, waistCm: Number, hipCm: Number, heightCm: Number }],
@@ -235,6 +262,8 @@ export const ReturnRequest = mongoose.model('ReturnRequest', returnRequestSchema
 export const ProductReview = mongoose.model('ProductReview', productReviewSchema)
 export const Notification = mongoose.model('Notification', notificationSchema)
 export const Offer = mongoose.model('Offer', offerSchema)
+export const Banner = mongoose.model('Banner', bannerSchema)
+export const DeliveryPolicy = mongoose.model('DeliveryPolicy', deliveryPolicySchema)
 export const SizeGuide = mongoose.model('SizeGuide', sizeGuideSchema)
 export const QrCampaign = mongoose.model('QrCampaign', qrCampaignSchema)
 export const QrScan = mongoose.model('QrScan', qrScanSchema)

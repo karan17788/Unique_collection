@@ -26,6 +26,15 @@ if (config.nodeEnv !== 'production') {
   }
 }
 app.use(cors({ origin: [...clientOrigins], credentials: true }))
+if (config.nodeEnv === 'production') {
+  app.use((req, res, next) => {
+    if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) return next()
+    if (!clientOrigins.has(req.get('Origin'))) {
+      return res.status(403).json({ message: 'This request origin is not allowed.' })
+    }
+    next()
+  })
+}
 app.use(express.json({ limit: '100kb' }))
 app.use('/api/auth', rateLimit({ windowMs: 15 * 60 * 1000, limit: 30, standardHeaders: 'draft-7', legacyHeaders: false }))
 app.use('/api', rateLimit({ windowMs: 15 * 60 * 1000, limit: 300, standardHeaders: 'draft-7', legacyHeaders: false }))

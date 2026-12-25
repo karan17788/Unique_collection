@@ -126,11 +126,12 @@ async function ensureReferralCode(user) {
 
 function setAuthCookie(res, token, rememberMe = false) {
   const secure = config.nodeEnv === 'production'
+  const sameSite = secure ? 'none' : 'lax'
   const maxAge = rememberMe ? 30 * 24 * 60 * 60 * 1000 : undefined
   res.cookie('uc_auth', token, {
     httpOnly: true,
     secure,
-    sameSite: 'lax',
+    sameSite,
     path: '/',
     ...(maxAge ? { maxAge } : {}),
   })
@@ -635,7 +636,7 @@ router.post('/auth/login', async (req, res) => {
 })
 
 router.post('/auth/logout', (req, res) => {
-  res.clearCookie('uc_auth', { httpOnly: true, secure: config.nodeEnv === 'production', sameSite: 'lax', path: '/' })
+  res.clearCookie('uc_auth', { httpOnly: true, secure: config.nodeEnv === 'production', sameSite: config.nodeEnv === 'production' ? 'none' : 'lax', path: '/' })
   res.json({ message: 'You have logged out successfully.' })
 })
 

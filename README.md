@@ -50,6 +50,7 @@ Required server variables:
 Optional server variables:
 
 - `PUBLIC_SITE_URL`: canonical HTTPS storefront origin used for QR campaigns and unsubscribe links.
+- `MONGODB_DNS_SERVERS`: optional comma-separated DNS server IPs for Atlas SRV discovery. Leave unset if the Render runtime resolves the Atlas hostname with its default resolver; only set it when a Render-side DNS check proves it is needed.
 - `TRUST_PROXY`: integer proxy-hop count (1–5); set only to the topology actually in front of Express, otherwise leave unset.
 - `DELIVERY_STANDARD_CHARGE`, `FREE_DELIVERY_THRESHOLD`, `DELIVERY_POLICY_TEXT`: fallback delivery settings. Values default to zero/empty; set real policy values in Admin → Website settings before launch.
 - `RAZORPAY_KEY_ID` and `RAZORPAY_KEY_SECRET`: set both for online payments and refunds. The secret belongs only on the API server.
@@ -60,14 +61,46 @@ Optional server variables:
 
 Client variables are public build-time values only: `VITE_API_URL`, `VITE_SHOP_WHATSAPP_NUMBER`, `VITE_SHOP_PHONE_NUMBER`, `VITE_SHOP_ADDRESS`, and `VITE_SHOP_INSTAGRAM_URL`. Never put credentials or private keys in any `VITE_*` variable.
 
-## Production deployment
+## Production deployment (Vercel + Render)
 
-1. Provision MongoDB Atlas or a managed MongoDB service. Create a dedicated database and least-privilege application user, restrict network access to the API host, enable automated backups, and test a restore before launch.
-2. Configure server environment variables on the API host; use `NODE_ENV=production`, a strong unique `JWT_SECRET`, the production `MONGODB_URI`, exact `CLIENT_ORIGIN`, and `PUBLIC_SITE_URL`. Set `TRUST_PROXY` only when deployed behind a known reverse proxy/load balancer.
-3. Create the first administrator with `ADMIN_NAME`, `ADMIN_EMAIL`, and a one-time `ADMIN_PASSWORD`, then run `npm run admin:create -w server`. Remove the password from the host environment after the command succeeds. Do not expose administrator credentials or enable public admin registration.
-4. Configure the client build variables, especially `VITE_API_URL` and the public shop contact details. Build with `npm ci` followed by `npm run build`; publish `client/dist` to static hosting with SPA route fallback enabled. Run the API with `npm ci` and `npm start` from the repository root (or `npm run start -w server`).
-5. Configure HTTPS for both the storefront and API at the hosting/reverse-proxy layer. Set CORS to the exact storefront origin, ensure the API is reachable at `VITE_API_URL`, and confirm forwarded-proxy settings before enabling rate limiting in production.
-6. Before opening the shop, inspect the catalog, replace/deactivate all demonstration content, add real products and stock, set delivery policy, and place a test COD order. Do not use the development database for production.
+Keep the existing Atlas database. Before deployment, verify the Atlas database name, take a provider backup, and use a dedicated database user with only the permissions the API needs. Restrict Atlas Network Access to the Render service's outbound IPs where available; do not use unrestricted access as the default.
+
+### Render API
+
+Create a Render Web Service from the repository with the repository root as its root directory:
+
+- Build command: `npm ci`
+- Start command: `npm start -w server`
+- Health-check path: `/api/health`
+
+Render supplies `PORT`; the API listens on it and only starts after MongoDB connects. Configure these variables in Render's environment settings, never in source control:
+
+- `NODE_ENV=production`
+- `MONGODB_URI`: the existing Atlas connection string for `UNIQUE_COLLECTION`
+- `JWT_SECRET`: a unique random value of at least 32 characters
+- `CLIENT_ORIGIN`: the exact HTTPS Vercel production origin, with no path or trailing slash
+- `PUBLIC_SITE_URL`: the exact HTTPS storefront origin
+- `SEED_PRODUCTS=false`: prevents startup seed logic from changing existing catalog records
+
+Set `TRUST_PROXY` only to the hop count documented for the actual Render topology. Add the existing Razorpay **test** credentials, Cloudinary credentials, and SMTP settings to Render only if those integrations are needed. Do not set `ADMIN_PASSWORD` or rerun `admin:create` for an existing administrator.
+
+### Vercel storefront
+
+Import the same repository into Vercel and use the repository root as the project root. `vercel.json` sets the build command and `client/dist` output directory and sends React Router paths to the SPA entry point.
+
+Set `VITE_API_URL` to the Render API URL ending in `/api` (for example, `https://<render-service>.onrender.com/api`). Set only public shop contact values in `VITE_*` variables. Vite embeds these values in public assets; never place credentials or private keys there.
+
+After Vercel assigns the production domain, update Render's `CLIENT_ORIGIN` and `PUBLIC_SITE_URL` to that exact HTTPS origin and redeploy the API. Keep CORS restricted to the storefront origin; do not use `*` with credentials.
+
+### Cross-site authentication and release checks
+
+Vercel and Render default domains are cross-site. In production, the auth cookie is `Secure; SameSite=None`, and state-changing API requests must include an `Origin` matching `CLIENT_ORIGIN`. Some browsers block third-party cookies even with these attributes; if sign-in does not persist in a target browser, use custom storefront/API subdomains under one registrable domain or a same-origin API proxy.
+
+Keep `SEED_PRODUCTS=false` for the existing Atlas database. If enabled in production, seed logic can deactivate sample-marked products; it does not belong in a production deployment that must preserve catalog state.
+
+Before launch, verify the deployed health endpoint, product listing, direct refresh of routes such as `/admin`, and browser CORS/cookie behavior. Then test registration/login, cart and wishlist, checkout, COD, admin order handling, invoices, images, and SMTP in a controlled environment. Razorpay must remain in test mode until verification is complete; do not make real payments or send customer notifications during testing. Code paths for refunds, returns, coupons, inventory, and notifications exist, but must not be called “verified” until each is exercised safely.
+
+The API's `health` endpoint is available at `/api/health`. The application currently has no automated end-to-end suite. `server/test-smtp.js` sends an actual email to the configured SMTP user and is not part of the server start command; do not run it against production SMTP. SMTP configuration can be checked with a connection-only verification.
 
 For Razorpay, configure test credentials and complete a test-mode payment first, then switch to live credentials only after the provider account is production-approved. The API creates/reuses payment orders, verifies the signature, fetches the payment, and marks it paid only when Razorpay reports a captured payment matching the expected amount and currency. All orders still require admin approval. COD is not treated as paid until the order is delivered. Refund requests are sent through Razorpay; pending or ambiguous results must be reconciled in the Razorpay dashboard before another refund attempt. Webhooks/reconciliation jobs are not configured.
 

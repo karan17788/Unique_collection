@@ -112,7 +112,7 @@ async function ensureReferralCode(user) {
       const updated = await User.findOneAndUpdate(
         { _id: user._id, $or: [{ referralCode: { $exists: false } }, { referralCode: null }, { referralCode: '' }] },
         { $set: { referralCode: createReferralCode() } },
-        { new: true },
+        { returnDocument: 'after' },
       )
       if (updated?.referralCode) return updated.referralCode
       const current = await User.findById(user._id).select('referralCode')
@@ -404,7 +404,7 @@ async function applyRazorpayRefund(order, refund, reason, changedBy) {
           },
           $push: { statusHistory: { status: 'cancelled', note: `Razorpay refund ${refund.status}: ${reason}` } },
         },
-    { new: true },
+    { returnDocument: 'after' },
   )
   if (!updated) return null
   if (refund.status === 'failed') return { order: updated, refundStatus: refund.status }
@@ -435,7 +435,7 @@ router.post('/newsletter', async (req, res) => {
     subscriber = await NewsletterSubscriber.findOneAndUpdate(
       { email: parsed.data.email },
       { $set: { active: true }, $setOnInsert: { unsubscribeToken: crypto.randomBytes(24).toString('hex') } },
-      { upsert: true, new: true, runValidators: true },
+      { upsert: true, returnDocument: 'after', runValidators: true },
     )
   } catch (error) {
     if (error.code !== 11000) throw error
@@ -453,7 +453,7 @@ router.post('/newsletter/unsubscribe', async (req, res) => {
   const subscriber = await NewsletterSubscriber.findOneAndUpdate(
     { unsubscribeToken: parsed.data.token, active: true },
     { $set: { active: false } },
-    { new: true },
+    { returnDocument: 'after' },
   ).select('_id')
   if (!subscriber) return res.status(404).json({ message: 'This unsubscribe link is invalid or has already been used.' })
   res.json({ message: 'You have been unsubscribed from UNIQUE COLLECTION updates.' })
@@ -943,7 +943,7 @@ router.patch('/notifications/mine/:id/read', authenticate, async (req, res) => {
   const notification = await Notification.findOneAndUpdate(
     { _id: req.params.id, user: req.user._id, readAt: null },
     { $set: { readAt: new Date() } },
-    { new: true },
+    { returnDocument: 'after' },
   )
   if (!notification) return res.status(404).json({ message: 'Notification not found or already read.' })
   res.json({ notification })
@@ -981,7 +981,7 @@ router.patch('/orders/mine/:id/cancel', authenticate, async (req, res) => {
   const cancelled = await Order.findOneAndUpdate(
     { _id: order._id, user: req.user._id, status: { $in: ['pending', 'confirmed', 'processing'] }, inventoryReserved: order.inventoryReserved },
     { $set: { status: 'cancelled', inventoryReserved: false }, $push: { statusHistory: { status: 'cancelled', note: 'Cancelled by customer' } } },
-    { new: true, runValidators: true },
+    { returnDocument: 'after', runValidators: true },
   )
   if (!cancelled) return res.status(409).json({ message: 'This order has already been updated.' })
   if (order.inventoryReserved) await releaseStock(order.items, order._id, req.user._id, 'Customer cancelled order')
@@ -1020,7 +1020,7 @@ router.post('/payments/razorpay/order', authenticate, async (req, res) => {
     paymentStatus: 'pending',
     razorpayOrderId: '',
     $or: [{ razorpayOrderCreatingAt: null }, { razorpayOrderCreatingAt: { $lt: new Date(Date.now() - 120000) } }],
-  }, { $set: { razorpayOrderCreatingAt: lockStartedAt } }, { new: true })
+  }, { $set: { razorpayOrderCreatingAt: lockStartedAt } }, { returnDocument: 'after' })
   if (!lock) {
     const latest = await Order.findOne({ _id: order._id, user: req.user._id })
     if (latest?.razorpayOrderId) {
@@ -1035,7 +1035,7 @@ router.post('/payments/razorpay/order', authenticate, async (req, res) => {
     const saved = await Order.findOneAndUpdate(
       { _id: order._id, user: req.user._id, razorpayOrderId: '', razorpayOrderCreatingAt: lockStartedAt },
       { $set: { razorpayOrderId: razorpayOrder.id, razorpayOrderCreatingAt: null } },
-      { new: true },
+      { returnDocument: 'after' },
     )
     if (!saved) return res.status(409).json({ message: 'The payment session could not be attached to this order. Contact support before retrying payment.' })
   } catch (error) {
@@ -1070,7 +1070,7 @@ router.post('/payments/razorpay/verify', authenticate, async (req, res) => {
   const claimed = await Order.findOneAndUpdate(
     { _id: order._id, user: req.user._id, razorpayOrderId: razorpay_order_id, paymentStatus: { $nin: ['paid', 'refunded'] }, razorpayPaymentId: '' },
     { $set: { paymentStatus: 'paid', razorpayPaymentId: razorpay_payment_id, inventoryReservationInProgress: true } },
-    { new: true },
+    { returnDocument: 'after' },
   )
   if (!claimed) {
     order = await Order.findById(order._id)
@@ -1130,7 +1130,7 @@ router.patch('/admin/banners/:id', async (req, res) => {
   const parsed = bannerSchema.partial().safeParse(req.body)
   if (!parsed.success) return res.status(400).json({ message: parsed.error.issues[0]?.message || 'Please check the banner details.' })
   if (parsed.data.targetPath && !isSafeBannerPath(parsed.data.targetPath)) return res.status(400).json({ message: 'Banner destinations must be safe, same-site storefront paths.' })
-  const banner = await Banner.findByIdAndUpdate(req.params.id, parsed.data, { new: true, runValidators: true })
+  const banner = await Banner.findByIdAndUpdate(req.params.id, parsed.data, { returnDocument: 'after', runValidators: true })
   if (!banner) return res.status(404).json({ message: 'Banner not found.' })
   res.json({ banner })
 })
@@ -1157,7 +1157,7 @@ router.patch('/admin/delivery-policy', async (req, res) => {
   const saved = await DeliveryPolicy.findOneAndUpdate(
     { key: 'default' },
     { $set: { ...policy, changedBy: req.user._id } },
-    { new: true, upsert: true, runValidators: true, setDefaultsOnInsert: true },
+    { returnDocument: 'after', upsert: true, runValidators: true, setDefaultsOnInsert: true },
   ).lean()
   res.json({ policy: { standardCharge: saved.standardCharge, freeDeliveryThreshold: saved.freeDeliveryThreshold, policyText: saved.policyText, updatedAt: saved.updatedAt } })
 })
@@ -1351,7 +1351,7 @@ router.patch('/admin/size-guides/:id', async (req, res) => {
   if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ message: 'Invalid size guide.' })
   const parsed = sizeGuideSchema.partial().safeParse(req.body)
   if (!parsed.success) return res.status(400).json({ message: parsed.error.issues[0]?.message || 'Check the size guide details.' })
-  const guide = await SizeGuide.findByIdAndUpdate(req.params.id, parsed.data, { new: true, runValidators: true })
+  const guide = await SizeGuide.findByIdAndUpdate(req.params.id, parsed.data, { returnDocument: 'after', runValidators: true })
   if (!guide) return res.status(404).json({ message: 'Size guide not found.' })
   res.json({ guide })
 })
@@ -1469,7 +1469,7 @@ router.patch('/admin/coupons/:id', async (req, res) => {
   const existing = await Coupon.findById(req.params.id)
   if (!existing) return res.status(404).json({ message: 'Coupon not found.' })
   if ((parsed.data.discountType || existing.discountType) === 'percentage' && (parsed.data.discountValue ?? existing.discountValue) > 100) return res.status(400).json({ message: 'Percentage discounts cannot exceed 100%.' })
-  const coupon = await Coupon.findByIdAndUpdate(req.params.id, parsed.data, { new: true, runValidators: true })
+  const coupon = await Coupon.findByIdAndUpdate(req.params.id, parsed.data, { returnDocument: 'after', runValidators: true })
   if (!coupon) return res.status(404).json({ message: 'Coupon not found.' })
   res.json({ coupon })
 })
@@ -1527,7 +1527,7 @@ router.patch('/admin/reviews/:id', async (req, res) => {
   if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ message: 'Invalid review.' })
   const parsed = z.object({ approved: z.boolean() }).safeParse(req.body)
   if (!parsed.success) return res.status(400).json({ message: 'Choose whether to approve or hide this review.' })
-  const review = await ProductReview.findByIdAndUpdate(req.params.id, { approved: parsed.data.approved }, { new: true })
+  const review = await ProductReview.findByIdAndUpdate(req.params.id, { approved: parsed.data.approved }, { returnDocument: 'after' })
   if (!review) return res.status(404).json({ message: 'Review not found.' })
   res.json({ review })
 })
@@ -1548,7 +1548,7 @@ router.patch('/admin/offers/:id', async (req, res) => {
   if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ message: 'Invalid offer.' })
   const parsed = z.object({ name: z.string().trim().min(2).max(100).optional(), description: z.string().max(500).optional(), startsAt: z.string().datetime().optional(), endsAt: z.string().datetime().optional(), products: z.array(z.string().refine(mongoose.isValidObjectId)).optional(), categories: z.array(z.string().trim().max(60)).optional(), active: z.boolean().optional() }).safeParse(req.body)
   if (!parsed.success) return res.status(400).json({ message: 'Check the offer details.' })
-  const offer = await Offer.findByIdAndUpdate(req.params.id, parsed.data, { new: true, runValidators: true })
+  const offer = await Offer.findByIdAndUpdate(req.params.id, parsed.data, { returnDocument: 'after', runValidators: true })
   if (!offer) return res.status(404).json({ message: 'Offer not found.' })
   res.json({ offer })
 })
@@ -1607,7 +1607,7 @@ router.post('/admin/orders/:id/refund', async (req, res) => {
       inventoryReservationInProgress: false,
     },
     { $set: { razorpayRefundStatus: 'pending', razorpayRefundReason: parsed.data.reason } },
-    { new: true },
+    { returnDocument: 'after' },
   )
   if (!lockedOrder) return res.status(409).json({ message: 'This order or its refund status changed. Refresh and try again.' })
   const gateway = new Razorpay({ key_id: config.razorpayKeyId, key_secret: config.razorpayKeySecret })
@@ -1689,7 +1689,7 @@ router.post('/admin/orders/:id/approve', async (req, res) => {
   const confirmed = await Order.findOneAndUpdate(
     { _id: order._id, status: 'pending' },
     { $set: { status: 'confirmed', confirmedAt: new Date(), inventoryReserved: true, inventoryIssue: '' }, $push: { statusHistory: { status: 'confirmed', note: 'Order approved by administrator' } } },
-    { new: true, runValidators: true },
+    { returnDocument: 'after', runValidators: true },
   )
   if (!confirmed) {
     if (reservedHere) await releaseStock(order.items)
@@ -1710,7 +1710,7 @@ router.post('/admin/orders/:id/reject', async (req, res) => {
   const rejected = await Order.findOneAndUpdate(
     { _id: order._id, status: 'pending' },
     { $set: { status: 'rejected', rejectedAt: new Date(), rejectionReason: parsed.data.reason }, $push: { statusHistory: { status: 'rejected', note: parsed.data.reason } } },
-    { new: true, runValidators: true },
+    { returnDocument: 'after', runValidators: true },
   )
   if (!rejected) return res.status(409).json({ message: 'This order has already been processed.' })
   if (order.inventoryReserved) {
@@ -1743,7 +1743,7 @@ router.patch('/admin/orders/:id', async (req, res) => {
   const updated = await Order.findOneAndUpdate(
     { _id: order._id, status: order.status },
     { $set: changes, $push: { statusHistory: { status: req.body.status, note: `Order status updated to ${req.body.status.replaceAll('_', ' ')}`, changedAt: new Date() } } },
-    { new: true, runValidators: true },
+    { returnDocument: 'after', runValidators: true },
   )
   if (!updated) return res.status(409).json({ message: 'This order has already been updated.' })
   if (req.body.status === 'cancelled' && order.inventoryReserved) await releaseStock(order.items, order._id, req.user._id, 'Administrator cancelled order')
@@ -1804,7 +1804,7 @@ router.patch('/admin/products/:id', async (req, res) => {
   if (changes.stockByVariant) changes.stock = changes.stockByVariant.reduce((sum, item) => sum + item.stock, 0)
   if (changes.name) changes.slug = slugify(changes.name)
   try {
-    const product = await Product.findByIdAndUpdate(req.params.id, changes, { new: true, runValidators: true })
+    const product = await Product.findByIdAndUpdate(req.params.id, changes, { returnDocument: 'after', runValidators: true })
     if (!product) return res.status(404).json({ message: 'Product not found.' })
     res.json({ product })
   } catch (error) {

@@ -61,7 +61,7 @@ Optional server variables:
 
 Client variables are public build-time values only: `VITE_API_URL`, `VITE_SHOP_WHATSAPP_NUMBER`, `VITE_SHOP_PHONE_NUMBER`, `VITE_SHOP_ADDRESS`, and `VITE_SHOP_INSTAGRAM_URL`. Never put credentials or private keys in any `VITE_*` variable.
 
-## Production deployment (Vercel + Render)
+## Production deployment (Netlify + Render)
 
 Keep the existing Atlas database. Before deployment, verify the Atlas database name, take a provider backup, and use a dedicated database user with only the permissions the API needs. Restrict Atlas Network Access to the Render service's outbound IPs where available; do not use unrestricted access as the default.
 
@@ -78,23 +78,23 @@ Render supplies `PORT`; the API listens on it and only starts after MongoDB conn
 - `NODE_ENV=production`
 - `MONGODB_URI`: the existing Atlas connection string for `UNIQUE_COLLECTION`
 - `JWT_SECRET`: a unique random value of at least 32 characters
-- `CLIENT_ORIGIN`: the exact HTTPS Vercel production origin, with no path or trailing slash
+- `CLIENT_ORIGIN`: the exact HTTPS Netlify production origin, with no path or trailing slash
 - `PUBLIC_SITE_URL`: the exact HTTPS storefront origin
 - `SEED_PRODUCTS=false`: prevents startup seed logic from changing existing catalog records
 
 Set `TRUST_PROXY` only to the hop count documented for the actual Render topology. Add the existing Razorpay **test** credentials, Cloudinary credentials, and SMTP settings to Render only if those integrations are needed. Do not set `ADMIN_PASSWORD` or rerun `admin:create` for an existing administrator.
 
-### Vercel storefront
+### Netlify storefront
 
-Import the same repository into Vercel and use the repository root as the project root. `vercel.json` sets the build command and `client/dist` output directory and sends React Router paths to the SPA entry point.
+Import the same repository into Netlify and leave the base directory at the repository root. The root `netlify.toml` sets the build command to `npm run build`, the publish directory to `client/dist`, and rewrites React Router paths to the SPA entry point.
 
-Set `VITE_API_URL` to the Render API URL ending in `/api` (for example, `https://<render-service>.onrender.com/api`). Set only public shop contact values in `VITE_*` variables. Vite embeds these values in public assets; never place credentials or private keys there.
+In Netlify's **Site configuration → Environment variables**, set `VITE_API_URL` to `https://unique-collection-ei99.onrender.com/api`. Set only public shop contact values in other `VITE_*` variables. Vite embeds these values in the frontend during the build, so save the variable and trigger a new deploy after adding or changing it; never put credentials or private keys in `VITE_*` variables.
 
-After Vercel assigns the production domain, update Render's `CLIENT_ORIGIN` and `PUBLIC_SITE_URL` to that exact HTTPS origin and redeploy the API. Keep CORS restricted to the storefront origin; do not use `*` with credentials.
+After Netlify assigns the production domain, update Render's `CLIENT_ORIGIN` and `PUBLIC_SITE_URL` to that exact HTTPS origin and redeploy the API. If the storefront uses additional production domains, list each exact HTTPS origin in `CLIENT_ORIGIN`, separated by commas. Keep CORS restricted to the storefront origins; do not use `*` with credentials.
 
 ### Cross-site authentication and release checks
 
-Vercel and Render default domains are cross-site. In production, the auth cookie is `Secure; SameSite=None`, and state-changing API requests must include an `Origin` matching `CLIENT_ORIGIN`. Some browsers block third-party cookies even with these attributes; if sign-in does not persist in a target browser, use custom storefront/API subdomains under one registrable domain or a same-origin API proxy.
+Netlify and Render default domains are cross-site. In production, the auth cookie is `Secure; SameSite=None`, and state-changing API requests must include an `Origin` matching `CLIENT_ORIGIN`. Some browsers block third-party cookies even with these attributes; if sign-in does not persist in a target browser, use custom storefront/API subdomains under one registrable domain or a same-origin API proxy.
 
 Keep `SEED_PRODUCTS=false` for the existing Atlas database. If enabled in production, seed logic can deactivate sample-marked products; it does not belong in a production deployment that must preserve catalog state.
 
